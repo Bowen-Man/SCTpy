@@ -139,4 +139,4 @@ Method papers and numerical references used in SCTpy:
 
 ## License
 
-BSD-3-Clause. See [LICENSE](LICENSE) and [docs/LICENSING.md](docs/LICENSING.md).
+MIT. See [LICENSE](LICENSE) and [docs/LICENSING.md](docs/LICENSING.md).

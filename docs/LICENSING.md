@@ -1,12 +1,11 @@
 # Licensing and independent provenance
 
-Snapshot date: **2026-11-02**.
+Dependency snapshot date: **2026-11-02**. Project license updated: **2026-11-29**.
 
 ## Project license
 
-This repository uses **BSD-3-Clause**. It is the common permissive license used by central
-scverse projects including AnnData (observed at `bcdcf2cfb1d47ecba5471f4a3a89ed91439b6797`)
-and Scanpy. It is compatible with the observed licenses of likely integration dependencies:
+This repository uses **MIT**, selected by the maintainer on **2026-11-29**.
+The dependency license observations below remain separate from the project's license:
 
 | Project | Observed version/commit | License |
 |---|---|---|
