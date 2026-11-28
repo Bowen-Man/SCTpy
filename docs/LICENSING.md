@@ -25,11 +25,11 @@ legal advice.
 `satijalab/sctransform`, `glmGamPoi` 1.22.0, the fixed
 `Bowen-Man/sctransform-cpu` v0.4.0 oracle, current `Zikun-Yang/SCTransform`, and the
 `saketkc/pySCTransform` license file are GPL-covered.
-They are not dependencies, build inputs, or vendored artifacts. Public R source may be
-consulted to identify algorithmic behavior, but the Python design, naming, vectorization,
-tests, and documentation are independently written. No reference R runtime, Fortran
-library, DLL, shared object, wheel, native binary, source text, test, comment, or file
-layout is copied or shipped here.
+These packages are not runtime or build dependencies of SCTpy. Method references,
+historical implementation observations, and numerical oracle outputs are recorded
+separately. The MIT declaration does not establish historical source independence;
+provenance remains subject to maintainer review. This release makes no strict
+clean-room claim. Reference R runtimes and binaries are not shipped in the package.
 
 The official papers are open-access CC BY 4.0 and may be used to derive mathematical
 behavior with attribution. Public API manuals and implementation source may establish

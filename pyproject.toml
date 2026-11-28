@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sctpy"
 version = "0.1.0a1"
-description = "Native SCTransform v2 for Python"
+description = "SCTransform normalization for Python with optional GPU fitting"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
