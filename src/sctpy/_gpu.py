@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from functools import lru_cache
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -13,7 +14,7 @@ from ._fit import (
     GeneFit,
     _cox_reid_score_batch,
     _negative_log_likelihood_and_gradient,
-    _scaled_digamma_difference,
+    _scaled_digamma_series,
     fit_cox_reid_offset_batch,
     offset_intercept,
 )
@@ -28,6 +29,24 @@ def _import_cupy() -> tuple[Any, Any]:
             "the CuPy Cox-Reid backend requires an optional CUDA extra"
         ) from error
     return cp, special.digamma
+
+
+@lru_cache(maxsize=1)
+def _scaled_digamma_kernel(cp: Any, digamma: Any) -> Any:
+    cutoff = (6.0 * np.finfo(np.float64).eps) ** (1.0 / 13.0)
+
+    @cp.fuse()
+    def series_kernel(phi: Any, counts: Any) -> Any:
+        return _scaled_digamma_series(phi, counts, xp=cp)
+
+    def evaluate(dispersion: Any, counts: Any) -> Any:
+        phi = cp.minimum(dispersion, cutoff)
+        series = series_kernel(phi, counts)
+        theta = cp.minimum(1.0 / dispersion, 1.0 / cutoff)
+        direct = theta * (digamma(theta + counts) - digamma(theta))
+        return cp.where(dispersion <= cutoff, series, direct)
+
+    return evaluate
 
 
 def _cox_reid_score_cupy(
@@ -55,7 +74,7 @@ def _cox_reid_score_cupy(
     )
 
     digamma_score = cp.sum(
-        _scaled_digamma_difference(dispersion, counts, xp=cp, psi=digamma), axis=1
+        _scaled_digamma_kernel(cp, digamma)(dispersion[:, None], counts), axis=1
     )
 
     weights = mu / (1.0 + dispersion[:, None] * mu)

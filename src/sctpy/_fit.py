@@ -185,6 +185,24 @@ def _cox_reid_score(log_dispersion: float, y: np.ndarray, mu: np.ndarray) -> flo
     )
 
 
+def _scaled_digamma_series(phi: Any, counts: Any, *, xp: Any = np) -> Any:
+    scaled_counts = phi * counts
+    log_ratio = xp.log1p(scaled_counts)
+    series = log_ratio / phi + 0.5 * scaled_counts / (1.0 + scaled_counts)
+    # expm1(-2*k*t) = expm1(-2*t) * sum(exp(-2*j*t), j=0..k-1).
+    first_difference = xp.expm1(-2.0 * log_ratio)
+    ratio_squared = 1.0 + first_difference
+    geometric_sum = 1.0
+    phi_power = phi
+    phi_squared = phi * phi
+    coefficients = (1 / 12, -1 / 120, 1 / 252, -1 / 240, 1 / 132, -691 / 32760)
+    for coefficient in coefficients:
+        series -= coefficient * phi_power * first_difference * geometric_sum
+        geometric_sum = 1.0 + ratio_squared * geometric_sum
+        phi_power = phi_power * phi_squared
+    return series
+
+
 def _scaled_digamma_difference(
     dispersion: Any, counts: Any, *, xp: Any = np, psi: Any = digamma
 ) -> Any:
@@ -195,14 +213,15 @@ def _scaled_digamma_difference(
     per count, independently of observed oracle agreement.
     """
     cutoff = (6.0 * np.finfo(np.float64).eps) ** (1.0 / 13.0)
+    if xp is np:
+        small = dispersion <= cutoff
+        output = np.empty_like(counts, dtype=np.float64)
+        output[small] = _scaled_digamma_series(dispersion[small, None], counts[small])
+        theta = (1.0 / dispersion[~small])[:, None]
+        output[~small] = theta * (psi(theta + counts[~small]) - psi(theta))
+        return output
     phi = xp.minimum(dispersion, cutoff)[:, None]
-    log_ratio = xp.log1p(phi * counts)
-    series = log_ratio / phi + 0.5 * (phi * counts) / (1.0 + phi * counts)
-    # B_(2k)/(2k), k=1..6, from the Bernoulli-number expansion.
-    coefficients = (1 / 12, -1 / 120, 1 / 252, -1 / 240, 1 / 132, -691 / 32760)
-    for k, coefficient in enumerate(coefficients, start=1):
-        power = 2 * k
-        series -= coefficient * phi ** (power - 1) * xp.expm1(-power * log_ratio)
+    series = _scaled_digamma_series(phi, counts, xp=xp)
     theta = (1.0 / dispersion)[:, None]
     # Bound the unused branch too, avoiding cancellation at huge theta.
     direct_theta = xp.minimum(theta, 1.0 / cutoff)

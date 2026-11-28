@@ -10,6 +10,7 @@ from sctpy import _gpu, fit_transform
 from sctpy._fit import fit_cox_reid_offset_batch
 from sctpy._gpu import (
     _import_cupy,
+    _scaled_digamma_kernel,
     fit_cox_reid_offset_batch_cupy,
 )
 from sctpy.core import SCTConfig
@@ -81,13 +82,34 @@ def test_cupy_roots_match_numpy(cupy_device) -> None:
     )
 
 
+def test_fused_digamma_matches_both_cpu_branches(cupy_device):
+    from cupyx.scipy.special import digamma
+
+    from sctpy._fit import _scaled_digamma_difference
+
+    cp = cupy_device
+    cutoff = (6.0 * np.finfo(np.float64).eps) ** (1.0 / 13.0)
+    phi = np.array([1e-12, 1e-8, cutoff, np.nextafter(cutoff, np.inf), 2.0])
+    counts = np.tile([0.0, 1.0, 2.0, 12.0, 128.0], (len(phi), 1))
+    actual = _scaled_digamma_kernel(cp, digamma)(
+        cp.asarray(phi[:, None]), cp.asarray(counts)
+    )
+    np.testing.assert_allclose(
+        cp.asnumpy(actual),
+        _scaled_digamma_difference(phi, counts),
+        rtol=2e-12,
+        atol=2e-12,
+    )
+
+
 @pytest.mark.parametrize(
     "container", [np.asarray, sparse.csr_matrix, sparse.csc_matrix]
 )
 @pytest.mark.parametrize(
     "output,dtype", [("full", "float64"), ("full", "float32"), ("summary", "float64")]
 )
-def test_full_pipeline_parity(cupy_device, container, output, dtype):
+@pytest.mark.parametrize("batch_size", [64, 512])
+def test_full_pipeline_parity(cupy_device, container, output, dtype, batch_size):
     counts = container(generate_counts(genes=200, cells=96, seed=20261103))
     names = dict(
         gene_names=tuple(f"g{i}" for i in range(200)),
@@ -100,7 +122,7 @@ def test_full_pipeline_parity(cupy_device, container, output, dtype):
     actual = fit_transform(
         counts,
         **names,
-        config=replace(config, cox_reid_backend="cupy"),
+        config=replace(config, cox_reid_backend="cupy", cox_reid_batch_size=batch_size),
         selection=expected.selection,
         return_corrected_umi=True,
     )
