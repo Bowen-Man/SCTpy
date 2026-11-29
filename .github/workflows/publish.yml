@@ -6,7 +6,7 @@ on:
       tag:
         description: Published GitHub release tag
         required: true
-        default: v0.1.0a1
+        default: v0.1.0a2
         type: string
 
 permissions:

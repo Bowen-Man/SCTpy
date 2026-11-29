@@ -1,16 +1,14 @@
 # SCTpy
 
 SCTransform normalization for raw UMI counts in Python, with NumPy/SciPy,
-AnnData support and optional CuPy GPU fitting. Current version: **0.1.0a1 (alpha)**.
+AnnData support and optional CuPy GPU fitting. Current version: **0.1.0a2 (alpha)**.
 
 ## Install
 
-Python 3.10 or later:
+Python 3.10 or later. The PyPI distribution is `sct-python`; the import is `sctpy`:
 
 ```bash
-git clone https://github.com/Bowen-Man/SCTpy.git
-cd SCTpy
-python -m pip install ".[anndata]"
+python -m pip install "sct-python[anndata]==0.1.0a2"
 ```
 
 ## Quickstart
@@ -35,8 +33,8 @@ plain `SCTConfig()` selects the research defaults.
 
 ## GPU
 
-Install `".[anndata,gpu]"` for CUDA 13 or `".[anndata,gpu-cu12]"` for CUDA 12,
-then select:
+Install `"sct-python[anndata,gpu]==0.1.0a2"` for CUDA 13 or
+`"sct-python[anndata,gpu-cu12]==0.1.0a2"` for CUDA 12, then select:
 
 ```python
 config = SCTConfig.r_v2(cox_reid_backend="cupy", cox_reid_batch_size=512)
