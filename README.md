@@ -52,7 +52,7 @@ SCTpy provides dispersion fitting, regularization, Pearson residuals, HVG rankin
 and optional corrected UMI counts. Batch models, extra covariates and a full GPU
 pipeline are outside the current release.
 
-See the [method specification](docs/SCT_V2_SPEC.md),
+See the [API reference](docs/API.md), [method specification](docs/SCT_V2_SPEC.md),
 [validation](docs/VALIDATION.md), [GPU details](docs/RAPIDS_INTEGRATION.md)
 and [licensing and provenance](docs/LICENSING.md). Method references include
 [Hafemeister & Satija (2019)](https://doi.org/10.1186/s13059-019-1874-1)
