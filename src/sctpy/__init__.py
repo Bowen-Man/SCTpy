@@ -7,7 +7,7 @@ from .core import SCTConfig, SCTResult, fit_transform
 from .selection import SelectionManifest, create_selection_manifest
 
 try:
-    __version__ = version("sctpy")
+    __version__ = version("sct-python")
 except PackageNotFoundError:  # pragma: no cover - only an unpackaged source tree
     __version__ = "0+unknown"
 
