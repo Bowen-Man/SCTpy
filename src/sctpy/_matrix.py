@@ -128,6 +128,13 @@ def prepare_counts_with_depths(
             )
             if borrow and not matrix.has_canonical_format:
                 matrix = matrix.copy()
+        elif matrix.format == "coo":
+            # COO conversion sums duplicates before a CSR constructor's dtype
+            # conversion. Promote the raw values first to avoid overflow.
+            data = matrix.data.astype(np.float64, copy=False)
+            matrix = sparse.csr_matrix(
+                (data, (matrix.row, matrix.col)), shape=matrix.shape
+            )
         else:
             matrix = sparse.csr_matrix(matrix, dtype=np.float64, copy=True)
         if not matrix.has_canonical_format:

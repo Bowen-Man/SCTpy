@@ -40,6 +40,26 @@ def test_sparse_duplicate_entries_cannot_hide_negative_counts() -> None:
         _fit(counts)
 
 
+@pytest.mark.parametrize("container", [sparse.coo_matrix, sparse.coo_array])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    "dtype, a, b", [(np.uint8, 200, 100), (np.int8, 100, 100), (np.float32, 2**24, 1)]
+)
+def test_coo_duplicates_sum_in_float64(container, transpose, dtype, a, b):
+    data = np.array([a, b, 3, 4], dtype=dtype)
+    counts = container((data, ([0, 0, 1, 1], [1, 1, 0, 2])), shape=(2, 3))
+    matrix, _, _, depths = _matrix.prepare_counts_with_depths(
+        counts.T if transpose else counts,
+        gene_names=["x", "y"],
+        cell_names=["a", "b", "c"],
+        orientation="cells_by_genes" if transpose else "genes_by_cells",
+    )
+    assert matrix.has_canonical_format and matrix.dtype == np.float64
+    np.testing.assert_array_equal(matrix.toarray(), [[0, a + b, 0], [3, 0, 4]])
+    np.testing.assert_array_equal(depths, [3, a + b, 4])
+    np.testing.assert_array_equal(counts.data, [a, b, 3, 4])
+
+
 @pytest.mark.parametrize("container", [sparse.csr_matrix, sparse.csc_matrix])
 @pytest.mark.parametrize(
     "data, error",
