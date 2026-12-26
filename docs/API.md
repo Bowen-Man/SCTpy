@@ -100,7 +100,7 @@ research mode. Prefer `SCTConfig.r_v2()` when using the v2 profile.
 | `residual_dtype` | `"float64"` | `"float64"` or `"float32"` residual computation/storage. Fitting and summary reductions remain float64. |
 | `cox_reid_gene_bin_size` | `None` | Optional local dispersion-trend bin size. |
 | `cox_reid_batch_size` | `None` | Optional positive batch size for dispersion roots. |
-| `cox_reid_backend` | `"numpy"` | `"numpy"` or `"cupy"`; CuPy requires batched Cox–Reid fitting. |
+| `cox_reid_backend` | `"numpy"` | `"numpy"` or `"cupy"`. CuPy requires batched Cox–Reid fitting and also accelerates large float64 residual blocks. |
 
 `SCTConfig.r_v2(*, min_cells=5, n_genes=2000, n_cells=2000, seed=1448145,
 residual_block_size=256, residual_output="full", residual_dtype="float64",
@@ -110,8 +110,9 @@ regularization, `r_stats` smoothing, clamped support and moment-ratio
 postprocessing. It does not change the constructor defaults.
 
 The read-only `statistical_mode` property reports `"native"`, `"r_v2"` or
-`"experimental"` for the configuration. GPU acceleration currently covers
-dispersion fitting; outputs remain CPU arrays or sparse matrices.
+`"experimental"` for the configuration. The [CuPy backend](RAPIDS_INTEGRATION.md)
+can compute Pearson residuals, summaries and corrected UMI counts on the GPU.
+Outputs remain CPU arrays or sparse matrices.
 
 ## `SCTResult`
 

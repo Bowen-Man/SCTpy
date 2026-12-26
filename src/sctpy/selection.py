@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy import sparse
 from scipy.ndimage import gaussian_filter1d
 
 from ._matrix import CountMatrix, matrix_detection_count
@@ -87,6 +88,33 @@ def create_selection_manifest(
     seed: int,
 ) -> SelectionManifest:
     """Create the independently specified v2 cell/gene selection manifest."""
+    manifest, _ = _select_fit_counts(
+        counts_gxc=counts_gxc,
+        gene_names=gene_names,
+        cell_names=cell_names,
+        eligible_genes=eligible_genes,
+        geometric_mean=geometric_mean,
+        min_cells=min_cells,
+        requested_genes=requested_genes,
+        requested_cells=requested_cells,
+        seed=seed,
+    )
+    return manifest
+
+
+def _select_fit_counts(
+    *,
+    counts_gxc: CountMatrix,
+    gene_names: Sequence[str],
+    cell_names: Sequence[str],
+    eligible_genes: np.ndarray,
+    geometric_mean: np.ndarray,
+    min_cells: int,
+    requested_genes: int | None,
+    requested_cells: int | None,
+    seed: int,
+) -> tuple[SelectionManifest, CountMatrix]:
+    """Return the sampled columns alongside the manifest for reuse during fitting."""
     genes, cells = counts_gxc.shape
     if genes != len(gene_names) or cells != len(cell_names):
         raise ValueError("count matrix shape does not match gene and cell names")
@@ -101,7 +129,12 @@ def create_selection_manifest(
         else np.sort(rng.choice(cells, size=cell_count, replace=False))
     )
 
-    detected = matrix_detection_count(counts_gxc[:, selected_cells])
+    fit_counts = (
+        counts_gxc
+        if cell_count == cells and type(counts_gxc) is sparse.csr_matrix
+        else counts_gxc[:, selected_cells]
+    )
+    detected = matrix_detection_count(fit_counts)
     candidates = np.flatnonzero(eligible_genes & (detected >= min_cells))
     gene_count = (
         candidates.size
@@ -122,7 +155,7 @@ def create_selection_manifest(
                 p=_inverse_density_weights(abundance),
             )
         )
-    return SelectionManifest(
+    manifest = SelectionManifest(
         schema_version=1,
         seed=seed,
         algorithm="sct_v2_inverse_density_pcg64_v1",
@@ -135,6 +168,7 @@ def create_selection_manifest(
         requested_genes=requested_genes,
         requested_cells=requested_cells,
     )
+    return manifest, fit_counts
 
 
 def _inverse_density_weights(values: np.ndarray) -> np.ndarray:

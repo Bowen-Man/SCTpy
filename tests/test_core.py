@@ -29,6 +29,27 @@ def _overdispersed_fixture() -> tuple[np.ndarray, tuple[str, ...], tuple[str, ..
     return counts, genes, cell_names
 
 
+@pytest.mark.parametrize("r_v2", [False, True])
+def test_sparse_poisson_intercepts_reuse_exact_row_sums(monkeypatch, r_v2):
+    from sctpy import core
+
+    def fail_if_dense(*args):
+        pytest.fail("Poisson intercept unexpectedly materialized a full row")
+
+    monkeypatch.setattr(core, "dense_gene_row", fail_if_dense)
+    x = np.array([[1, 0, 1, 0, 1, 0], [0, 1, 0, 1, 0, 1], [2, 0, 0, 0, 0, 0]])
+    config = SCTConfig.r_v2 if r_v2 else SCTConfig
+    result = fit_transform(
+        sparse.csr_matrix(x),
+        gene_names=("a", "b", "c"),
+        cell_names=tuple(f"cell{i}" for i in range(6)),
+        config=config(min_cells=3, n_genes=None, n_cells=None),
+    )
+    expected = np.log(3.0 / (6.0 if r_v2 else 8.0))
+    assert_array_equal(result.raw_intercept, [expected, expected, np.nan])
+    assert_array_equal(result.regularized_intercept, result.raw_intercept)
+
+
 def test_all_poisson_path_matches_closed_form_residuals() -> None:
     counts = np.array([[1, 0, 1, 0, 1, 0], [0, 1, 0, 1, 0, 1]])
     result = fit_transform(
