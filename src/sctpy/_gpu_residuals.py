@@ -101,7 +101,7 @@ def _csr_kernels(cp: Any) -> Any:
 
     extern "C" __global__ void compact(
             const long long* values, int width, int tiles, int size,
-            int* offsets, int* columns, long long* data) {
+            int* offsets, int* columns, void* data, int narrow) {
         const int tid = blockIdx.x * blockDim.x + threadIdx.x;
         const int tile = tid / 32;
         if (tile >= size) return;
@@ -112,11 +112,15 @@ def _csr_kernels(cp: Any) -> Any:
         const unsigned mask = __ballot_sync(0xffffffffu, x != 0);
         if (!data) {
             if (lane == 0) offsets[tile] = __popc(mask);
+            // The first pass borrows the unused leading row pointer for flags.
+            if (x < 0) atomicOr(columns, 2);
+            else if (x > 65535) atomicOr(columns, 1);
         } else if (x != 0) {
             const int start = tile ? offsets[tile - 1] : 0;
             const int index = start + __popc(mask & ((1u << lane) - 1));
             columns[index] = col;
-            data[index] = x;
+            if (narrow) static_cast<unsigned short*>(data)[index] = x;
+            else static_cast<long long*>(data)[index] = x;
         }
     }
     """
@@ -177,22 +181,30 @@ def _host_csr(cp: Any, counts: Any) -> sparse.csr_matrix:
         np.int32(size),
     )
     offsets = cp.empty(size, dtype=cp.int32)
-    compact(grid, (256,), (*args, offsets, np.uint64(0), np.uint64(0)))
+    pointers = cp.zeros(rows + 1, dtype=cp.int32)
+    compact(grid, (256,), (*args, offsets, pointers, np.uint64(0), np.int32(0)))
     cp.cumsum(offsets, dtype=cp.int32, out=offsets)
-    ptr = np.empty(rows + 1, dtype=np.int32)
+    pointers[1:] = offsets[tiles - 1 :: tiles]
+    ptr = cp.asnumpy(pointers)
+    flags = int(ptr[0])
+    if flags & 2:
+        raise OverflowError("corrected UMI values exceed int64 range")
     ptr[0] = 0
-    ptr[1:] = cp.asnumpy(offsets[tiles - 1 :: tiles])
     nnz = int(ptr[-1])
     if not nnz:
         return sparse.csr_matrix(counts.shape, dtype=np.int64)
-    # Transfer packed values and columns together, with aligned int64 data.
-    packed = cp.empty(3 * nnz, dtype=cp.int32)
-    compact(grid, (256,), (*args, offsets, packed[2 * nnz :], packed))
+    # Put the wider field first for alignment, even for odd nnz. Keep small
+    # counts compact until the final copy into the public int64 CSR.
+    narrow = flags == 0
+    packed = cp.empty(3 * nnz, dtype=cp.uint16 if narrow else cp.int32)
+    first, last = slice(None, 2 * nnz), slice(2 * nnz, None)
+    cols, values = (first, last) if narrow else (last, first)
+    compact(
+        grid, (256,), (*args, offsets, packed[cols], packed[values], np.int32(narrow))
+    )
     host = cp.asnumpy(packed)
-    data = host[: 2 * nnz].view(np.int64)
-    if np.any(data < 0):
-        raise OverflowError("corrected UMI values exceed int64 range")
-    columns = host[2 * nnz :]
+    data = host[values].view(np.uint16 if narrow else np.int64)
+    columns = host[cols].view(np.int32)
     return sparse.csr_matrix((data, columns, ptr), shape=counts.shape)
 
 

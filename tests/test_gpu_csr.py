@@ -39,10 +39,26 @@ def test_gpu_csr_warp_boundaries(cupy_device, width):
                 )
 
 
+@pytest.mark.parametrize(
+    "maximum, dtype",
+    [(65535, np.uint16), (65536, np.int64), (np.iinfo(np.int64).max, np.int64)],
+)
+def test_gpu_csr_lossless_transfer_with_odd_nnz(cupy_device, maximum, dtype):
+    cp = cupy_device
+    x = np.zeros((3, 65537), dtype=np.int64)
+    x[0, 31:33] = [7, 2]
+    x[-1, -1] = maximum
+    with cp.cuda.Stream(non_blocking=True):
+        result = _host_csr(cp, cp.asarray(x))
+    assert result.dtype == dtype and result.has_canonical_format
+    np.testing.assert_array_equal(result.toarray(), x)
+
+
 def test_gpu_csr_overflow_after_empty_warps(cupy_device):
     cp = cupy_device
     x = cp.zeros((3, 97), dtype=cp.int64)
     assert _host_csr(cp, x).nnz == 0
+    x[0, 0] = 65536
     x[-1, -1] = -1
     with pytest.raises(OverflowError, match="int64"):
         _host_csr(cp, x)

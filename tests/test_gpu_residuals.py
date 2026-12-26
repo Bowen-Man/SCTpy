@@ -94,6 +94,7 @@ def test_residual_blocks_match_host(
         assert actual[0] is None
     if correct:
         assert actual[1].has_canonical_format
+        assert actual[1].dtype == np.int64
         assert actual[1][0, 0] == 26  # Unclipped quotient with an SD floor.
         assert actual[1][2, 0] == 90  # An implicit zero gains a count.
         for key in ("data", "indices", "indptr"):
