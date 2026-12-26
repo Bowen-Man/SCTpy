@@ -638,11 +638,9 @@ def fit_transform(
     ):
         raise ValueError("corrected_umi_depth must be finite and positive")
     if batch is not None:
-        raise NotImplementedError("batch models are not implemented in 0.1.0a1")
+        raise NotImplementedError("batch models are not implemented")
     if covariates is not None:
-        raise NotImplementedError(
-            "additional covariates are not implemented in 0.1.0a1"
-        )
+        raise NotImplementedError("additional covariates are not implemented")
     resolved_config = config if config is not None else SCTConfig()
     stage_start = perf_counter()
     counts_gxc, checked_genes, checked_cells, library_size = prepare_counts_with_depths(

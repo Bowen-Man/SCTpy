@@ -1,14 +1,14 @@
 # SCTpy
 
 SCTransform normalization for raw UMI counts in Python, with NumPy/SciPy,
-AnnData support and optional CuPy GPU fitting. Current version: **0.1.0a2 (alpha)**.
+AnnData support and optional CuPy GPU fitting. Current version: **0.1.0a3 (alpha)**.
 
 ## Install
 
 Python 3.10 or later. The PyPI distribution is `sct-python`; the import is `sctpy`:
 
 ```bash
-python -m pip install "sct-python[anndata]==0.1.0a2"
+python -m pip install "sct-python[anndata]==0.1.0a3"
 ```
 
 ## Quickstart
@@ -33,16 +33,16 @@ plain `SCTConfig()` selects the research defaults.
 
 ## GPU
 
-Install `"sct-python[anndata,gpu]==0.1.0a2"` for CUDA 13 or
-`"sct-python[anndata,gpu-cu12]==0.1.0a2"` for CUDA 12, then select:
+Install `"sct-python[anndata,gpu]==0.1.0a3"` for CUDA 13 or
+`"sct-python[anndata,gpu-cu12]==0.1.0a3"` for CUDA 12, then select:
 
 ```python
 config = SCTConfig.r_v2(cox_reid_backend="cupy", cox_reid_batch_size=512)
 ```
 
-The GPU backend accelerates dispersion fitting. Other stages include CPU work,
-and results use NumPy/SciPy. Dense residual output can be avoided with
-`residual_output="summary"`.
+CuPy accelerates dispersion fitting and can compute Pearson residuals, summaries
+and corrected UMI counts for large float64 blocks. Inputs and outputs stay on
+the CPU. Use `residual_output="summary"` to skip storing the dense residual matrix.
 
 ## Scope and documentation
 
