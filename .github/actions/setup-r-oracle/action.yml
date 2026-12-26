@@ -8,13 +8,15 @@ runs:
       with:
         r-version: "4.5.2"
         use-public-rspm: true
-    # A transitive dependency can otherwise resolve matrixStats to the latest binary.
+    # Named archives keep transitive dependencies from selecting newer binaries.
+    # BiocParallel 1.44.0 fails to compile with the Boost headers in BH 1.93.
     - uses: r-lib/actions/setup-r-dependencies@v2
       with:
         packages: |
           any::sctransform@0.4.3
           bioc::glmGamPoi@1.22.0
           matrixStats=url::https://cran.r-project.org/src/contrib/Archive/matrixStats/matrixStats_1.5.0.tar.gz
+          BH=url::https://cran.r-project.org/src/contrib/Archive/BH/BH_1.90.0-1.tar.gz
         install-pandoc: false
         cache-version: 2
     - name: Verify isolated oracle versions
@@ -23,7 +25,8 @@ runs:
         expected <- c(
           sctransform = "0.4.3",
           glmGamPoi = "1.22.0",
-          matrixStats = "1.5.0"
+          matrixStats = "1.5.0",
+          BH = "1.90.0.1"
         )
         actual <- vapply(
           names(expected),
