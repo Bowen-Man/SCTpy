@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -8,6 +8,7 @@ from scipy import sparse
 
 MatrixOrientation = Literal["genes_by_cells", "cells_by_genes"]
 CountMatrix = np.ndarray | sparse.csr_matrix
+_Statistics = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 _BLOCK_NNZ = 1 << 20
 _LOG_TABLE_SIZE = 1 << 16
 
@@ -168,33 +169,112 @@ def prepare_counts_with_depths(
     return prepared, checked_genes, checked_cells, library_size
 
 
+def _csr_capacity(lengths: np.ndarray) -> int:
+    # A single long row may exceed the target. Never split a reduction.
+    return max(min(_BLOCK_NNZ, 1 << 17), int(lengths.max(initial=0)))
+
+
+def _log_table(nnz: int, capacity: int) -> np.ndarray | None:
+    if nnz < _LOG_TABLE_SIZE or 2 * capacity + _LOG_TABLE_SIZE > _BLOCK_NNZ:
+        return None
+    return np.log1p(np.arange(_LOG_TABLE_SIZE, dtype=np.float64))
+
+
+def _csr_blocks(
+    ptr: np.ndarray, lengths: np.ndarray, capacity: int
+) -> Iterator[tuple[np.ndarray, int, int]]:
+    rows = np.flatnonzero(lengths)
+    ends = ptr[rows + 1]
+    first = 0
+    while first < rows.size:
+        start = int(ptr[rows[first]])
+        stop = int(np.searchsorted(ends, start + capacity, side="right"))
+        yield rows[first:stop], start, int(ends[stop - 1])
+        first = stop
+
+
+def _try_jit_input(
+    counts: object,
+) -> tuple[sparse.csr_matrix, np.ndarray, _Statistics] | None:
+    """Fuse validation and row moments for the integer CSR borrowing path."""
+    if (
+        type(counts) is not sparse.csr_matrix
+        or hasattr(np, "set_numeric_ops")
+        or np.geterrcall() is not None
+        or np.geterr()
+        != {"over": "warn", "under": "ignore", "invalid": "warn", "divide": "warn"}
+    ):
+        return None
+    ptr, indices, data = counts.indptr, counts.indices, counts.data
+    genes, cells = counts.shape
+    if not all(
+        type(a) is np.ndarray and a.dtype == np.int32 and a.ndim == 1 and a.flags.carray
+        for a in (ptr, indices, data)
+    ):
+        return None
+    if (
+        genes < 1
+        or not 2 <= cells <= data.size
+        or ptr.size != genes + 1
+        or ptr[0] != 0
+        or ptr[-1] != data.size
+        or data.size != indices.size
+        or np.any(ptr[1:] < ptr[:-1])
+    ):
+        return None
+    lengths = np.diff(ptr)
+    capacity = _csr_capacity(lengths)
+    table = _log_table(data.size, capacity)
+    if table is None:
+        return None
+
+    from ._jit_input import collect
+
+    # The table and block limits bound each row's sum of squares below
+    # 2**53. Even int32's maximum nnz times the largest count fits exactly.
+    target = np.empty(data.size, dtype=np.float64)
+    depth = np.zeros(cells, dtype=np.float64)
+    sums = np.zeros(genes, dtype=np.float64)
+    squares = np.zeros_like(sums)
+    logs = np.zeros_like(sums)
+    transformed = np.empty(capacity, dtype=np.float64)
+    for group, start, end in _csr_blocks(ptr, lengths, capacity):
+        if not collect(
+            ptr,
+            indices,
+            data,
+            int(group[0]),
+            int(group[-1]) + 1,
+            target,
+            depth,
+            sums,
+            squares,
+            table,
+            transformed,
+        ):
+            return None
+        logs[group] = np.add.reduceat(transformed[: end - start], ptr[group] - start)
+    if np.any(depth <= 0):
+        return None
+    matrix = sparse.csr_matrix((target, indices, ptr), shape=counts.shape, copy=False)
+    # The kernel verified strict ordering independently of the caller's flags.
+    matrix.has_canonical_format = True
+    stats = _finish_statistics(cells, sums, lengths.astype(np.int64), squares, logs)
+    return matrix, depth, stats
+
+
 def _csr_transformed_sums(
     counts: sparse.csr_matrix, *, validated: bool = False
 ) -> tuple[np.ndarray, np.ndarray]:
     """Retain CSR reduction order, using bounded blocks of whole rows."""
     ptr = counts.indptr
     lengths = np.diff(ptr)
-    rows = np.flatnonzero(lengths)
     squares = np.zeros(counts.shape[0], dtype=np.float64)
     logs = np.zeros_like(squares)
-    # A single long row may exceed the target. Never split a reduction.
-    capacity = max(min(_BLOCK_NNZ, 1 << 17), int(lengths.max(initial=0)))
-    # Most raw UMI counts repeat small integers. Cache their exact transforms
-    # only when there are enough entries to amortize a 512 KiB table.
-    table = None
-    if (
-        validated
-        and counts.nnz >= _LOG_TABLE_SIZE
-        and 2 * capacity + _LOG_TABLE_SIZE <= _BLOCK_NNZ
-    ):
-        table = np.log1p(np.arange(_LOG_TABLE_SIZE, dtype=np.float64))
-    ends = ptr[rows + 1]
-    first = 0
-    while first < rows.size:
-        start = int(ptr[rows[first]])
-        stop = int(np.searchsorted(ends, start + capacity, side="right"))
-        group = rows[first:stop]
-        values = counts.data[start : ends[stop - 1]]
+    capacity = _csr_capacity(lengths)
+    table = _log_table(counts.nnz, capacity) if validated else None
+    for group, start, end in _csr_blocks(ptr, lengths, capacity):
+        values = counts.data[start:end]
         offsets = ptr[group] - start
         squares[group] = np.add.reduceat(np.square(values), offsets)
         # Only prepared matrices guarantee positive integer entries.
@@ -204,7 +284,6 @@ def _csr_transformed_sums(
             transformed = np.log1p(values)
         logs[group] = np.add.reduceat(transformed, offsets)
         del transformed
-        first = stop
     return squares, logs
 
 
@@ -217,11 +296,10 @@ def matrix_statistics(
 
 def _matrix_statistics_with_sums(
     counts_gxc: CountMatrix, *, validated: bool = False
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> _Statistics:
     """Keep the original row sums available for fitting Poisson intercepts."""
     n_cells = counts_gxc.shape[1]
     sums = np.asarray(counts_gxc.sum(axis=1), dtype=np.float64).ravel()
-    means = sums / n_cells
     detected = matrix_detection_count(counts_gxc)
     if (
         type(counts_gxc) is sparse.csr_matrix
@@ -241,6 +319,17 @@ def _matrix_statistics_with_sums(
         sum_squares = np.einsum("gc,gc->g", counts_gxc, counts_gxc)
         log_sums = np.log1p(counts_gxc).sum(axis=1)
 
+    return _finish_statistics(n_cells, sums, detected, sum_squares, log_sums)
+
+
+def _finish_statistics(
+    n_cells: int,
+    sums: np.ndarray,
+    detected: np.ndarray,
+    sum_squares: np.ndarray,
+    log_sums: np.ndarray,
+) -> _Statistics:
+    means = sums / n_cells
     if n_cells > 1:
         variances = (sum_squares - n_cells * means**2) / (n_cells - 1)
         variances = np.maximum(variances, 0.0)

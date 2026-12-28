@@ -51,7 +51,7 @@ jobs:
         run: |
           python -m pip install -e ".[jit]"
           python -c "import numba"
-          python -m pytest tests/test_jit_correction.py tests/test_jit_offset.py
+          python -m pytest tests/test_jit_correction.py tests/test_jit_offset.py tests/test_jit_input.py
 
   package:
     runs-on: ubuntu-latest

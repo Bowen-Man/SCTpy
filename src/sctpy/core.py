@@ -26,6 +26,8 @@ from ._matrix import (
     CountMatrix,
     MatrixOrientation,
     _matrix_statistics_with_sums,
+    _try_jit_input,
+    _validate_names,
     dense_gene_block,
     dense_gene_row,
     global_nonzero_median,
@@ -785,6 +787,7 @@ def fit_transform(
     cox_reid_workers: int = 1,
     jit_correction: bool = False,
     jit_offset: bool = False,
+    jit_input: bool = False,
 ) -> SCTResult:
     """Fit the documented SCT v2 core and return configured Pearson residuals.
 
@@ -801,6 +804,13 @@ def fit_transform(
     2**26 modeled gene-cell pairs), custom floating-point policies and
     unsupported inputs use the standard path. Compilation adds startup
     time and memory use on the first call.
+
+    Set ``jit_input=True`` to fuse R-v2 input checks and statistics on the
+    CPU with NumPy 2 and the optional ``sct-python[jit]`` extra. This targets
+    contiguous genes-by-cells int32 CSR matrices with at least 65536 entries.
+    Unsupported layouts and custom floating-point policies use the standard
+    path. Compilation adds first-call latency. Compare the combined time for
+    input validation and statistics when using this option.
 
     Set ``jit_offset=True`` to fuse host score calculations during CuPy
     offset fitting. This uses the optional ``sct-python[jit]`` extra with
@@ -825,6 +835,8 @@ def fit_transform(
         raise TypeError("jit_correction must be a bool")
     if type(jit_offset) is not bool:
         raise TypeError("jit_offset must be a bool")
+    if type(jit_input) is not bool:
+        raise TypeError("jit_input must be a bool")
     use_jit_offset = jit_offset and resolved_config.cox_reid_backend == "cupy"
     if type(cox_reid_workers) is not int or cox_reid_workers not in (1, 2):
         raise ValueError("cox_reid_workers must be 1 or 2")
@@ -835,18 +847,38 @@ def fit_transform(
     ):
         raise ValueError("two workers require batched NumPy Cox-Reid fitting")
     stage_start = perf_counter()
-    counts_gxc, checked_genes, checked_cells, library_size = prepare_counts_with_depths(
-        counts,
-        gene_names=gene_names,
-        cell_names=cell_names,
-        orientation=matrix_orientation,
-        borrow_csr=True,
+    prepared = (
+        _try_jit_input(counts)
+        if jit_input
+        and matrix_orientation == "genes_by_cells"
+        and resolved_config.statistical_mode == "r_v2"
+        else None
     )
+    if prepared is None:
+        counts_gxc, checked_genes, checked_cells, library_size = (
+            prepare_counts_with_depths(
+                counts,
+                gene_names=gene_names,
+                cell_names=cell_names,
+                orientation=matrix_orientation,
+                borrow_csr=True,
+            )
+        )
+    else:
+        counts_gxc, library_size, _ = prepared
+        checked_genes = _validate_names(
+            gene_names, expected=counts_gxc.shape[0], kind="gene"
+        )
+        checked_cells = _validate_names(
+            cell_names, expected=counts_gxc.shape[1], kind="cell"
+        )
     timing["input_validation"] = perf_counter() - stage_start
     genes, cells = counts_gxc.shape
     stage_start = perf_counter()
     gene_mean, gene_variance, detection_count, geometric_mean, gene_sum = (
         _matrix_statistics_with_sums(counts_gxc, validated=True)
+        if prepared is None
+        else prepared[2]
     )
     eligible = detection_count >= resolved_config.min_cells
     if not np.any(eligible):
