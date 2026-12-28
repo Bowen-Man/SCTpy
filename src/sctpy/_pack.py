@@ -1,4 +1,4 @@
-"""Optional single-threaded corrected-count packing for large CPU summaries."""
+"""Optional single-threaded residuals and corrected-count packing for large CPU summaries."""
 
 from __future__ import annotations
 
@@ -59,3 +59,34 @@ def pack(
                 used += 1
         lengths[r] = used - start
     return used, issue
+
+
+@njit(error_model="numpy", cache=False, parallel=False, fastmath=False)
+def standardize(
+    observed: np.ndarray,
+    rate: np.ndarray,
+    depth: np.ndarray,
+    phi: np.ndarray,
+    floor: float,
+    lo: float,
+    hi: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute both Pearson residuals for correction and clipped values for HVGs."""
+    g, n = observed.shape
+    if rate.size != g or phi.size != g or depth.size != n:
+        raise ValueError("incompatible model dimensions")
+    raw = np.empty_like(observed)
+    clipped = np.empty_like(observed)
+    for i in range(g):
+        r = rate[i]
+        q = phi[i]
+        for j in range(n):
+            mu = r * depth[j]
+            # Preserve separate float64 multiplications and addition.
+            var = mu + (mu * mu) * q
+            sd = np.sqrt(var)
+            den = sd if sd > floor else floor
+            residual = (observed[i, j] - mu) / den
+            raw[i, j] = residual
+            clipped[i, j] = lo if residual < lo else hi if residual > hi else residual
+    return raw, clipped

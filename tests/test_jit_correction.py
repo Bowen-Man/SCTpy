@@ -116,3 +116,64 @@ def test_jit_correction_preserves_mixed_support_and_empty_tail(monkeypatch, jit_
     for left, right in zip(actual[2:], expected[2:], strict=True):
         assert_array_equal(left, right)
     assert_array_equal(source.toarray(), counts)
+
+
+def test_standardize_preserves_pearson_and_clipping_bits(jit_pack):
+    depth = np.resize([0.0, 1.0, 0.25, 2.0**-64, 2.0**64, 7.0], 97)
+    depth.flags.writeable = False
+    observed = np.resize([0.0, 36.0, 1.0, 0.0, 1.0], (3, depth.size))
+    rate = np.array([0.0002, 0.3, 1.0])
+    phi = np.array([1.0, 2.0**-56, 0.0])
+    mu = rate[:, None] * depth
+    sd = np.sqrt(mu + mu**2 * phi[:, None])
+    expected = (observed - mu) / np.maximum(sd, 0.2)
+    raw, clipped = jit_pack.standardize(observed, rate, depth, phi, 0.2, -1.0, 2.0)
+    assert jit_pack.standardize.nopython_signatures
+    assert_array_equal(raw.view(np.uint64), expected.view(np.uint64))
+    assert_array_equal(
+        clipped.view(np.uint64), np.clip(expected, -1, 2).view(np.uint64)
+    )
+    with pytest.raises(ValueError):
+        jit_pack.standardize(observed, rate, depth[:-1], phi, 0.2, -1.0, 2.0)
+
+
+def test_standardize_preserves_depth_bins_and_fallbacks(monkeypatch, jit_pack):
+    depth = np.arange(1.0, 34.0)[::-1].copy()
+    counts = np.zeros((2, depth.size))
+    counts[0, -1] = 36
+    counts[1, 0] = 1
+    source = sparse.csr_matrix(counts)
+    options = dict(
+        eligible=np.ones(2, dtype=bool),
+        intercept=np.log([0.0002, 1.0]),
+        theta=np.array([1.0, np.inf]),
+        standard_deviation_floor=0.2,
+        block_size=2,
+        store_residuals=False,
+        residual_dtype="float64",
+        corrected_umi_depth=100.0,
+    )
+    standardize = jit_pack.standardize
+    calls = []
+
+    def track(*args):
+        calls.append(args[0].shape)
+        return standardize(*args)
+
+    monkeypatch.setattr(jit_pack, "standardize", track)
+    for library, clip in (
+        (depth, (-1.0, 1.0)),
+        (np.repeat(depth, 2)[::2], (-1.0, 1.0)),
+        (depth, (0.0, 1.0)),
+    ):
+        options.update(library_size=library, clip_range=clip)
+        expected = core._residuals_and_summary(counts, **options)
+        actual = core._residuals_and_summary(source, jit_correction=True, **options)
+        assert actual[1].has_canonical_format
+        assert actual[1][0, -1] == 26
+        assert actual[1][1, -1] == 90
+        for key in ("data", "indices", "indptr"):
+            assert_array_equal(getattr(actual[1], key), getattr(expected[1], key))
+        for left, right in zip(actual[2:], expected[2:], strict=True):
+            assert_array_equal(left, right)
+    assert calls == [counts.shape]

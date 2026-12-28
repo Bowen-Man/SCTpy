@@ -411,6 +411,25 @@ def _residuals_and_summary(
         and counts_gxc.data.min(initial=0.0) >= 0.0
         and counts_gxc.data.max(initial=0.0) <= 2.0**64
     )
+    use_standardization = (
+        use_pack
+        and working_library_size.flags.c_contiguous
+        and working_library_size.flags.aligned
+        and type(clip_range) is tuple
+        and len(clip_range) == 2
+        and type(clip_range[0]) is type(clip_range[1]) is float
+        and -np.inf < clip_range[0] < 0.0 < clip_range[1] < np.inf
+    )
+    model_depth = working_library_size
+    if use_standardization:
+        from ._pack import standardize
+
+        assert depth_bins is not None
+        # Only the support check needs model arrays. Remap each bin to its
+        # two endpoints while the kernel visits every original cell.
+        lo, hi = depth_bins
+        model_depth = working_library_size[np.concatenate((lo, hi))]
+        depth_bins = np.arange(lo.size), np.arange(lo.size, lo.size + hi.size)
     if use_pack:
         from ._pack import pack
 
@@ -424,7 +443,8 @@ def _residuals_and_summary(
         observed_float64 = dense_gene_block(counts_gxc, indices)
         observed = observed_float64.astype(working_dtype, copy=False)
         block_intercept = intercept[indices].astype(working_dtype, copy=False)
-        mu = np.exp(block_intercept[:, None]) * working_library_size[None, :]
+        model_rate = np.exp(block_intercept[:, None])
+        mu = model_rate * model_depth[None, :]
         inverse_theta = np.zeros(indices.size, dtype=working_dtype)
         finite_theta = np.isfinite(theta[indices])
         inverse_theta[finite_theta] = 1.0 / theta[indices[finite_theta]].astype(
@@ -434,58 +454,73 @@ def _residuals_and_summary(
         variance *= inverse_theta[:, None]
         np.add(mu, variance, out=variance)
         model_standard_deviation = np.sqrt(variance, out=variance)
-        if (
-            corrected_umi_depth is None
-            and type(standard_deviation_floor) is float
-            and type(model_standard_deviation) is np.ndarray
-            and model_standard_deviation.dtype == np.float64
-            and model_standard_deviation.flags.owndata
-            and model_standard_deviation.flags.c_contiguous
-            and model_standard_deviation.flags.aligned
-        ):
-            denominator = np.maximum(
-                model_standard_deviation,
+        if use_standardization:
+            pearson, block = standardize(
+                observed,
+                model_rate.ravel(),
+                working_library_size,
+                inverse_theta,
                 standard_deviation_floor,
-                out=model_standard_deviation,
+                clip_range[0],
+                clip_range[1],
             )
+            # Keep the original variance reduction and its full-width scratch.
+            denominator = np.empty_like(observed)
         else:
-            denominator = np.maximum(model_standard_deviation, standard_deviation_floor)
-        if (
-            (corrected_umi_depth is None or bounded_host)
-            and not hasattr(np, "set_numeric_ops")
-            and type(observed) is type(mu) is type(denominator) is np.ndarray
-            and observed.dtype == mu.dtype == denominator.dtype == np.float64
-            and observed.shape == mu.shape == denominator.shape
-            and observed.flags.c_contiguous
-            and mu.flags.c_contiguous
-            and denominator.flags.c_contiguous
-            and observed.flags.aligned
-            and mu.flags.aligned
-            and denominator.flags.aligned
-            and denominator.flags.owndata
-        ):
-            numerator = observed - mu
-            block = np.divide(numerator, denominator, out=numerator)
-            del numerator
-        else:
-            block = (observed - mu) / denominator
-        pearson = block if keep_unclipped else None
-        if (
-            corrected_umi_depth is None
-            and type(block) is np.ndarray
-            and block.dtype == np.float64
-            and block.flags.owndata
-            and block.flags.c_contiguous
-            and block.flags.aligned
-            and block.flags.writeable
-            and type(clip_range) is tuple
-            and type(clip_range[0]) is float
-            and type(clip_range[1]) is float
-            and -np.inf < clip_range[0] < clip_range[1] < np.inf
-        ):
-            np.clip(block, clip_range[0], clip_range[1], out=block)
-        else:
-            block = np.clip(block, clip_range[0], clip_range[1])
+            if (
+                corrected_umi_depth is None
+                and type(standard_deviation_floor) is float
+                and type(model_standard_deviation) is np.ndarray
+                and model_standard_deviation.dtype == np.float64
+                and model_standard_deviation.flags.owndata
+                and model_standard_deviation.flags.c_contiguous
+                and model_standard_deviation.flags.aligned
+            ):
+                denominator = np.maximum(
+                    model_standard_deviation,
+                    standard_deviation_floor,
+                    out=model_standard_deviation,
+                )
+            else:
+                denominator = np.maximum(
+                    model_standard_deviation, standard_deviation_floor
+                )
+            if (
+                (corrected_umi_depth is None or bounded_host)
+                and not hasattr(np, "set_numeric_ops")
+                and type(observed) is type(mu) is type(denominator) is np.ndarray
+                and observed.dtype == mu.dtype == denominator.dtype == np.float64
+                and observed.shape == mu.shape == denominator.shape
+                and observed.flags.c_contiguous
+                and mu.flags.c_contiguous
+                and denominator.flags.c_contiguous
+                and observed.flags.aligned
+                and mu.flags.aligned
+                and denominator.flags.aligned
+                and denominator.flags.owndata
+            ):
+                numerator = observed - mu
+                block = np.divide(numerator, denominator, out=numerator)
+                del numerator
+            else:
+                block = (observed - mu) / denominator
+            pearson = block if keep_unclipped else None
+            if (
+                corrected_umi_depth is None
+                and type(block) is np.ndarray
+                and block.dtype == np.float64
+                and block.flags.owndata
+                and block.flags.c_contiguous
+                and block.flags.aligned
+                and block.flags.writeable
+                and type(clip_range) is tuple
+                and type(clip_range[0]) is float
+                and type(clip_range[1]) is float
+                and -np.inf < clip_range[0] < clip_range[1] < np.inf
+            ):
+                np.clip(block, clip_range[0], clip_range[1], out=block)
+            else:
+                block = np.clip(block, clip_range[0], clip_range[1])
         residual_mean[indices] = np.mean(block, axis=1, dtype=np.float64)
         if cells > 1:
             if (
@@ -576,6 +611,11 @@ def _residuals_and_summary(
                 or np.geterr()["under"] != "ignore"
                 or not np.all(np.isfinite(pearson))
             ):
+                if use_standardization:
+                    # A nonfinite result violates the kernel's bounded-input contract.
+                    raise OverflowError(
+                        "corrected UMI calculation produced non-finite values"
+                    )
                 pearson = (observed_float64 - corrected_mu) / np.maximum(
                     corrected_standard_deviation, standard_deviation_floor
                 )
@@ -751,8 +791,9 @@ def fit_transform(
     is one worker. Fits with at most one batch or a custom NumPy floating-point
     error policy run on the calling thread.
 
-    Set ``jit_correction=True`` to request single-threaded Numba packing of
-    corrected counts. This requires ``sct-python[jit]`` only when used. It
+    Set ``jit_correction=True`` to request single-threaded Numba residual
+    standardization and corrected-count packing. This requires the optional
+    ``sct-python[jit]`` dependency only when used. It
     applies to large sparse R-v2 fits using NumPy 2, one worker, float64 summary
     output and ``return_corrected_umi=True``. Smaller inputs (fewer than
     2**26 modeled gene-cell pairs), custom floating-point policies and
