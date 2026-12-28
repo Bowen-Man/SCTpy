@@ -405,7 +405,7 @@ def _dispersion_roots_cupy(
 
 
 def fit_cox_reid_offset_batch_cupy(
-    counts: np.ndarray, exposure: np.ndarray
+    counts: np.ndarray, exposure: np.ndarray, *, jit_offset: bool = False
 ) -> list[GeneFit]:
     """Fit one CPU-resident gene block with CuPy dispersion roots.
 
@@ -426,7 +426,7 @@ def fit_cox_reid_offset_batch_cupy(
         0.0,
     )
     preliminary = [
-        offset_intercept(row, exposure, float(dispersion))
+        offset_intercept(row, exposure, float(dispersion), jit_offset=jit_offset)
         for row, dispersion in zip(counts, initial_dispersion, strict=True)
     ]
     intercept = np.asarray([value[0] for value in preliminary])

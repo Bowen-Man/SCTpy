@@ -204,21 +204,52 @@ def offset_intercept(
     y: np.ndarray,
     exposure: np.ndarray,
     dispersion: float,
+    *,
+    jit_offset: bool = False,
 ) -> tuple[float, int]:
     """Fit one offset intercept for a fixed NB2 dispersion."""
     total = float(y.sum())
     if total == 0.0:
         return -np.inf, 0
-    center = float(np.log(total / exposure.sum()))
+    depth = exposure.sum()
+    center = float(np.log(total / depth))
     if dispersion == 0.0:
         return center, 0
 
     lower = center - 30.0
     upper = center + 30.0
 
-    def score(intercept: float) -> float:
-        mu = np.exp(intercept) * exposure
-        return float(((y - mu) / (1.0 + dispersion * mu)).sum())
+    # For validated counts and positive depths these bounds keep even the
+    # bracket endpoints far from overflow. Preserve NumPy's error handling
+    # outside that domain and keep the original reduction in both paths.
+    if (
+        jit_offset
+        and not hasattr(np, "set_numeric_ops")
+        and type(y) is np.ndarray
+        and type(exposure) is np.ndarray
+        and y.ndim == 1
+        and exposure.shape == y.shape
+        and y.dtype == exposure.dtype == np.float64
+        and y.flags.carray
+        and exposure.flags.carray
+        and type(dispersion) is float
+        and 1.0e-100 <= dispersion <= 1.0e100
+        and 1.0 <= total <= 2.0**100
+        and 1.0 <= depth <= 2.0**100
+        and np.geterrcall() is None
+        and np.geterr()
+        == {"over": "warn", "under": "ignore", "invalid": "warn", "divide": "warn"}
+    ):
+        from ._jit_offset import score_terms
+
+        def score(intercept: float) -> float:
+            return float(score_terms(y, exposure, np.exp(intercept), dispersion).sum())
+
+    else:
+
+        def score(intercept: float) -> float:
+            mu = np.exp(intercept) * exposure
+            return float(((y - mu) / (1.0 + dispersion * mu)).sum())
 
     root, result = brentq(
         score,

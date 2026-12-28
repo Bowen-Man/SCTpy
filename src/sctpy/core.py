@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from time import perf_counter
 from typing import Literal
 
@@ -783,6 +784,7 @@ def fit_transform(
     covariates: object | None = None,
     cox_reid_workers: int = 1,
     jit_correction: bool = False,
+    jit_offset: bool = False,
 ) -> SCTResult:
     """Fit the documented SCT v2 core and return configured Pearson residuals.
 
@@ -799,6 +801,12 @@ def fit_transform(
     2**26 modeled gene-cell pairs), custom floating-point policies and
     unsupported inputs use the standard path. Compilation adds startup
     time and memory use on the first call.
+
+    Set ``jit_offset=True`` to fuse host score calculations during CuPy
+    offset fitting. This uses the optional ``sct-python[jit]`` extra with
+    NumPy 2 and adds first-call compilation time and memory. NumPy fits,
+    unsupported layouts and custom floating-point policies use the standard
+    path.
     """
     total_start = perf_counter()
     timing: dict[str, float] = {}
@@ -815,6 +823,9 @@ def fit_transform(
     resolved_config = config if config is not None else SCTConfig()
     if type(jit_correction) is not bool:
         raise TypeError("jit_correction must be a bool")
+    if type(jit_offset) is not bool:
+        raise TypeError("jit_offset must be a bool")
+    use_jit_offset = jit_offset and resolved_config.cox_reid_backend == "cupy"
     if type(cox_reid_workers) is not int or cox_reid_workers not in (1, 2):
         raise ValueError("cox_reid_workers must be 1 or 2")
     if cox_reid_workers == 2 and (
@@ -937,6 +948,8 @@ def fit_transform(
             from ._gpu import fit_cox_reid_offset_batch_cupy
 
             batch_fitter = fit_cox_reid_offset_batch_cupy
+            if use_jit_offset:
+                batch_fitter = partial(fit_cox_reid_offset_batch_cupy, jit_offset=True)
         else:
             batch_fitter = fit_cox_reid_offset_batch
         for start in range(0, fit_candidates.size, batch_size):
@@ -994,7 +1007,7 @@ def fit_transform(
         for gene_index, dispersion in zip(fitted, dispersion_trend, strict=True):
             y = dense_gene_row(fit_counts, int(gene_index))
             raw_intercept[gene_index], iterations = offset_intercept(
-                y, fit_library_size, float(dispersion)
+                y, fit_library_size, float(dispersion), jit_offset=use_jit_offset
             )
             fit_iterations[gene_index] += iterations
             fit_message[gene_index] = "Cox-Reid dispersion with local-median refit"
