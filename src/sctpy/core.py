@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from time import perf_counter
@@ -293,9 +294,15 @@ def _residuals_and_summary(
         corrected_columns.append(matrix.indices)
         corrected_values.append(matrix.data)
 
+    corrected_umi: sparse.csr_matrix | None = None
     host_indices = modeled_indices
     if use_cupy and working_dtype == np.dtype(np.float64):
-        from ._gpu_residuals import ResidualBlocks, ambiguous_rows, device_block_size
+        from ._gpu_residuals import (
+            ResidualBlocks,
+            _HostCorrection,
+            ambiguous_rows,
+            device_block_size,
+        )
 
         size = device_block_size(
             modeled_indices,
@@ -307,6 +314,19 @@ def _residuals_and_summary(
         )
         if size:
             device = ResidualBlocks(library_size)
+            if (
+                not store_residuals
+                and corrected_row_nnz is not None
+                and modeled_indices.size > size
+                and isinstance(counts_gxc, sparse.csr_matrix)
+                and max(genes, cells, counts_gxc.nnz) <= np.iinfo(np.int32).max
+            ):
+                # Input nnz is only a hint. If reservation fails, keep the
+                # per-block CSR path and allocate after counting the output.
+                with contextlib.suppress(MemoryError):
+                    device.writer = _HostCorrection(
+                        (genes, cells), modeled_indices, counts_gxc.nnz
+                    )
             for start in range(0, modeled_indices.size, size):
                 indices = modeled_indices[start : start + size]
                 values, means, variances, counts = device.compute(
@@ -326,6 +346,9 @@ def _residuals_and_summary(
                 if counts is not None:
                     append_corrected(indices, counts)
                 del values, counts
+            if device.writer is not None:
+                corrected_umi = device.writer.finish()
+                corrected_row_nnz = None
             del device
             # Repeat only ambiguous reductions in the original host order.
             # The corrected CSR already includes every modeled gene.
@@ -362,7 +385,8 @@ def _residuals_and_summary(
         and np.geterr()
         == {"over": "warn", "under": "ignore", "invalid": "warn", "divide": "warn"}
     )
-    if bounded_host:
+    # Also bound host tie checks when the completed GPU output stays live.
+    if bounded_host or corrected_umi is not None:
         block_size = min(block_size, max(1, (1 << 17) // cells))
     for start in range(0, host_indices.size, block_size):
         indices = host_indices[start : start + block_size]
@@ -579,7 +603,6 @@ def _residuals_and_summary(
     hvg_order = valid_hvg[order_within]
     hvg_rank = np.full(genes, -1, dtype=np.int64)
     hvg_rank[hvg_order] = np.arange(hvg_order.size, dtype=np.int64)
-    corrected_umi: sparse.csr_matrix | None = None
     if corrected_row_nnz is not None:
         if corrected_values:
             indptr = np.empty(genes + 1, dtype=np.int64)

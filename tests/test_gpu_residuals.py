@@ -149,3 +149,59 @@ def test_corrected_int64_upper_boundary(device, request, monkeypatch):
     opts["library_size"][:] = 2.0**63
     with pytest.raises(OverflowError, match="int64"):
         _residuals_and_summary(np.full((1, 2), 2.0**63), use_cupy=device, **opts)
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 4, 12])
+@pytest.mark.parametrize("first", [65535, 65536, 2**53 + 1])
+def test_host_correction_preserves_rows_and_integer_counts(capacity, first):
+    rows = np.array([0, 2, 3, 5])
+    x = np.zeros((6, 4), dtype=np.int64)
+    x[0, 3] = first
+    x[3, :2] = [1, 7]
+    x[5, 2] = 2**40
+    writer = gpu._HostCorrection(x.shape, rows, capacity)
+    for row in rows:
+        block = sparse.csr_matrix(x[row : row + 1])
+        writer.flush()
+        if block.nnz:
+            writer.append(block.indptr, block.data, block.indices)
+        else:
+            writer.append(block.indptr)
+    result = writer.finish()
+    assert result.dtype == np.int64 and result.has_canonical_format
+    np.testing.assert_array_equal(result.toarray(), x)
+
+
+def test_gpu_summary_rechecks_ties_with_bounded_host_blocks(cupy_device, monkeypatch):
+    from sctpy import core
+
+    x = sparse.eye(7, 65536, k=1, format="csr")
+    opts = _options(*x.shape)
+    opts.update(block_size=4, store_residuals=False, corrected_umi_depth=100.0)
+    opts["library_size"][1:] = 100.0
+    opts["eligible"][2] = False
+    expected = _residuals_and_summary(x, **opts)
+    completed = []
+    finish = gpu._HostCorrection.finish
+    dense = core.dense_gene_block
+    checked = []
+
+    def capture(self):
+        result = finish(self)
+        completed.append(result.nnz)
+        return result
+
+    def recheck(counts, rows):
+        block = dense(counts, rows)
+        assert block.nbytes <= 1 << 20
+        checked.extend(rows)
+        return block
+
+    monkeypatch.setattr(gpu._HostCorrection, "finish", capture)
+    monkeypatch.setattr(core, "dense_gene_block", recheck)
+    actual = _residuals_and_summary(x, use_cupy=True, **opts)
+    assert completed == [12]  # Each modeled row gains a count in column zero.
+    np.testing.assert_array_equal(checked, np.flatnonzero(opts["eligible"]))
+    assert actual[1].has_canonical_format and (actual[1] != expected[1]).nnz == 0
+    for i in range(2, 6):
+        np.testing.assert_array_equal(actual[i], expected[i])

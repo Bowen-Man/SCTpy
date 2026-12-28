@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from functools import lru_cache
 from typing import Any
 
@@ -162,7 +163,88 @@ def _device_counts(cp: Any, counts: CountMatrix, rows: np.ndarray) -> Any:
     return dense
 
 
-def _host_csr(cp: Any, counts: Any) -> sparse.csr_matrix:
+class _HostCorrection:
+    """Fill the previous corrected block while the device scans the next one."""
+
+    def __init__(self, shape: tuple[int, int], rows: np.ndarray, capacity: int) -> None:
+        self.shape = shape
+        self.rows = rows
+        self.row_nnz = np.zeros(shape[0], dtype=np.int64)
+        self.data: np.ndarray = np.empty(capacity, dtype=np.int64)
+        self.columns: np.ndarray = np.empty(capacity, dtype=np.int32)
+        self.row = self.stop = 0
+        self.pending: tuple[np.ndarray, np.ndarray] | None = None
+        self.extra: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def append(
+        self,
+        ptr: np.ndarray,
+        data: np.ndarray | None = None,
+        cols: np.ndarray | None = None,
+    ) -> None:
+        end = self.row + len(ptr) - 1
+        if data is not None:
+            assert cols is not None and self.pending is None
+            self.row_nnz[self.rows[self.row : end]] = np.diff(ptr)
+            self.pending = data, cols
+        self.row = end
+
+    def flush(self) -> None:
+        if self.pending is None:
+            return
+        values, cols = self.pending
+        self.pending = None
+        end = self.stop + values.size
+        if self.extra or end > self.data.size:
+            if (
+                not self.extra
+                and self.stop
+                and self.data[: self.stop].max() <= np.iinfo(np.uint16).max
+            ):
+                # Counts have passed the device overflow check. Only pack a
+                # prefix when every value fits without losing precision.
+                with contextlib.suppress(MemoryError):
+                    self.data = self.data[: self.stop].astype(np.uint16)
+            self.extra.append((values, cols))
+            return
+        self.data[self.stop : end] = values
+        self.columns[self.stop : end] = cols
+        self.stop = end
+
+    def finish(self) -> sparse.csr_matrix:
+        self.flush()
+        assert self.row == len(self.rows)
+        ptr = np.empty(self.shape[0] + 1, dtype=np.int64)
+        ptr[0] = 0
+        np.cumsum(self.row_nnz, out=ptr[1:])
+        if self.extra:
+            total = int(ptr[-1])
+            wide = max(*self.shape, total) > np.iinfo(np.int32).max
+            # Release each old prefix before allocating the next field.
+            data = np.empty(total, dtype=np.int64)
+            data[: self.stop] = self.data[: self.stop]
+            self.data = data
+            columns = np.empty(total, dtype=np.int64 if wide else np.int32)
+            columns[: self.stop] = self.columns[: self.stop]
+            self.columns = columns
+            while self.extra:
+                values, cols = self.extra.pop()
+                start = total - values.size
+                data[start:total] = values
+                columns[start:total] = cols
+                total = start
+                del values, cols
+            assert total == self.stop
+        else:
+            self.data.resize(self.stop)
+            self.columns.resize(self.stop)
+        assert self.data.size == self.columns.size == int(ptr[-1])
+        return sparse.csr_matrix((self.data, self.columns, ptr), shape=self.shape)
+
+
+def _host_csr(
+    cp: Any, counts: Any, writer: _HostCorrection | None = None
+) -> sparse.csr_matrix | None:
     # An implicit zero may acquire a count. Compact the whole corrected block
     # in row-major order, including coordinates absent from the input CSR.
     rows, cells = counts.shape
@@ -185,6 +267,8 @@ def _host_csr(cp: Any, counts: Any) -> sparse.csr_matrix:
     compact(grid, (256,), (*args, offsets, pointers, np.uint64(0), np.int32(0)))
     cp.cumsum(offsets, dtype=cp.int32, out=offsets)
     pointers[1:] = offsets[tiles - 1 :: tiles]
+    if writer is not None:
+        writer.flush()
     ptr = cp.asnumpy(pointers)
     flags = int(ptr[0])
     if flags & 2:
@@ -192,6 +276,9 @@ def _host_csr(cp: Any, counts: Any) -> sparse.csr_matrix:
     ptr[0] = 0
     nnz = int(ptr[-1])
     if not nnz:
+        if writer is not None:
+            writer.append(ptr)
+            return None
         return sparse.csr_matrix(counts.shape, dtype=np.int64)
     # Put the wider field first for alignment, even for odd nnz. Keep small
     # counts compact until the final copy into the public int64 CSR.
@@ -205,11 +292,15 @@ def _host_csr(cp: Any, counts: Any) -> sparse.csr_matrix:
     host = cp.asnumpy(packed)
     data = host[values].view(np.uint16 if narrow else np.int64)
     columns = host[cols].view(np.int32)
+    if writer is not None:
+        writer.append(ptr, data, columns)
+        return None
     return sparse.csr_matrix((data, columns, ptr), shape=counts.shape)
 
 
 class ResidualBlocks:
     def __init__(self, library_size: np.ndarray) -> None:
+        self.writer: _HostCorrection | None = None
         self.cp, _ = _import_cupy()
         self.depths = self.cp.asarray(library_size)
 
@@ -249,5 +340,5 @@ class ResidualBlocks:
         block *= block
         variance = block.sum(axis=1) / (counts.shape[1] - 1)
         del block
-        result = _host_csr(cp, corrected) if target is not None else None
+        result = _host_csr(cp, corrected, self.writer) if target is not None else None
         return residuals, cp.asnumpy(mean[:, 0]), cp.asnumpy(variance), result
