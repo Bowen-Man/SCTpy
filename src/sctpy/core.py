@@ -244,6 +244,9 @@ class SCTResult:
         }
 
 
+_JIT_MIN_POSITIONS = 1 << 26
+
+
 def _residuals_and_summary(
     counts_gxc: CountMatrix,
     *,
@@ -258,6 +261,7 @@ def _residuals_and_summary(
     residual_dtype: ResidualDType,
     corrected_umi_depth: float | None,
     use_cupy: bool = False,
+    jit_correction: bool = False,
 ) -> tuple[
     np.ndarray | None,
     sparse.csr_matrix | None,
@@ -388,6 +392,33 @@ def _residuals_and_summary(
     # Also bound host tie checks when the completed GPU output stays live.
     if bounded_host or corrected_umi is not None:
         block_size = min(block_size, max(1, (1 << 17) // cells))
+    use_pack = (
+        jit_correction is True
+        and not store_residuals
+        and bounded_host
+        and depth_bins is not None
+        and library_size.shape == (cells,)
+        and type(eligible) is np.ndarray
+        and eligible.shape == theta.shape == intercept.shape == (genes,)
+        and host_indices.size * cells >= _JIT_MIN_POSITIONS
+        and type(counts_gxc) is sparse.csr_matrix
+        and type(counts_gxc.indices) is type(counts_gxc.indptr) is np.ndarray
+        and counts_gxc.indices.flags.aligned
+        and counts_gxc.indptr.flags.aligned
+        and type(counts_gxc.data) is np.ndarray
+        and counts_gxc.data.ndim == 1
+        and counts_gxc.data.dtype == np.float64
+        and counts_gxc.data.min(initial=0.0) >= 0.0
+        and counts_gxc.data.max(initial=0.0) <= 2.0**64
+    )
+    if use_pack:
+        from ._pack import pack
+
+        capacity = min(block_size, host_indices.size)
+        lengths = np.empty(capacity, dtype=np.int64)
+        out_col = np.empty(capacity * cells, dtype=np.int32)
+        out_val = np.empty(capacity * cells, dtype=np.int64)
+
     for start in range(0, host_indices.size, block_size):
         indices = host_indices[start : start + block_size]
         observed_float64 = dense_gene_block(counts_gxc, indices)
@@ -567,6 +598,33 @@ def _residuals_and_summary(
             ):
                 del mu, corrected_mu, variance, model_standard_deviation
                 del denominator, corrected_standard_deviation
+            if use_pack and keep_support is not None:
+                assert isinstance(counts_gxc, sparse.csr_matrix)
+                assert corrected_row_nnz is not None
+                # The depth-bin check verified CSR order and uniqueness. Even an
+                # uncertified row emits at most one entry per original column.
+                used, issue = pack(
+                    pearson,
+                    target_mu.ravel(),
+                    np.sqrt(target_variance).ravel(),
+                    indices,
+                    keep_support,
+                    counts_gxc.indptr,
+                    counts_gxc.indices,
+                    lengths,
+                    out_col,
+                    out_val,
+                )
+                if issue == 2:
+                    raise OverflowError(
+                        "corrected UMI calculation produced non-finite values"
+                    )
+                if issue:
+                    raise OverflowError("corrected UMI values exceed int64 range")
+                corrected_row_nnz[indices] = lengths[: indices.size]
+                corrected_columns.append(out_col[:used].copy())
+                corrected_values.append(out_val[:used].copy())
+                continue
             corrected = target_mu + pearson * np.sqrt(target_variance)
             if (
                 not hasattr(np, "set_numeric_ops")
@@ -684,6 +742,7 @@ def fit_transform(
     batch: object | None = None,
     covariates: object | None = None,
     cox_reid_workers: int = 1,
+    jit_correction: bool = False,
 ) -> SCTResult:
     """Fit the documented SCT v2 core and return configured Pearson residuals.
 
@@ -691,6 +750,14 @@ def fit_transform(
     This requires batched fitting and can increase peak memory use. The default
     is one worker. Fits with at most one batch or a custom NumPy floating-point
     error policy run on the calling thread.
+
+    Set ``jit_correction=True`` to request single-threaded Numba packing of
+    corrected counts. This requires ``sct-python[jit]`` only when used. It
+    applies to large sparse R-v2 fits using NumPy 2, one worker, float64 summary
+    output and ``return_corrected_umi=True``. Smaller inputs (fewer than
+    2**26 modeled gene-cell pairs), custom floating-point policies and
+    unsupported inputs use the standard path. Compilation adds startup
+    time and memory use on the first call.
     """
     total_start = perf_counter()
     timing: dict[str, float] = {}
@@ -705,6 +772,8 @@ def fit_transform(
     if covariates is not None:
         raise NotImplementedError("additional covariates are not implemented")
     resolved_config = config if config is not None else SCTConfig()
+    if type(jit_correction) is not bool:
+        raise TypeError("jit_correction must be a bool")
     if type(cox_reid_workers) is not int or cox_reid_workers not in (1, 2):
         raise ValueError("cox_reid_workers must be 1 or 2")
     if cox_reid_workers == 2 and (
@@ -992,6 +1061,11 @@ def fit_transform(
         residual_dtype=resolved_config.residual_dtype,
         corrected_umi_depth=resolved_corrected_umi_depth,
         use_cupy=resolved_config.cox_reid_backend == "cupy",
+        jit_correction=(
+            jit_correction is True
+            and cox_reid_workers == 1
+            and resolved_config.statistical_mode == "r_v2"
+        ),
     )
     timing["residuals_and_hvg"] = perf_counter() - stage_start
     timing["total"] = perf_counter() - total_start
