@@ -83,6 +83,56 @@ def test_cupy_roots_match_numpy(cupy_device) -> None:
     )
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_replay_and_workspace_fallback_preserve_steps(cupy_device, mismatch):
+    cp = cupy_device
+    pool = cp.cuda.MemoryPool()
+    stream = cp.cuda.Stream(non_blocking=True)
+    calls = 0
+    with stream, cp.cuda.using_allocator(pool.malloc):
+        counter = cp.zeros(1, dtype=cp.int32)
+        baseline = pool.used_bytes()
+        allocator = cp.cuda.get_allocator()
+
+        def step():
+            nonlocal calls
+            calls += 1
+            size = 2 if mismatch and calls == 2 else 1
+            scratch = cp.empty(size, dtype=cp.int32)
+            cp.add(counter, 1, out=scratch)
+            cp.add(scratch, 0, out=counter)
+
+        _gpu._repeat_bisection(cp, step, 48)
+        assert cp.cuda.get_current_stream() == stream
+        assert cp.cuda.get_allocator() is allocator
+        assert counter.get()[0] == 48
+        assert calls == (49 if mismatch else 2)
+        stream.synchronize()
+        assert pool.used_bytes() == baseline
+
+
+def test_graph_results_match_eager_across_batches(cupy_device):
+    cp = cupy_device
+    pool = cp.cuda.MemoryPool()
+    rng = np.random.default_rng(1911228)
+    exposure = rng.uniform(30, 1000, size=257)
+
+    # Foreign allocators retain eager execution, even when backed by a pool.
+    def custom_allocator(size):
+        return pool.malloc(size)
+
+    with cp.cuda.Stream(non_blocking=True):
+        for scale in (0.1, 3.0):
+            counts = rng.poisson(scale, size=(9, exposure.size)).astype(np.float64)
+            with cp.cuda.using_allocator(custom_allocator):
+                expected = fit_cox_reid_offset_batch_cupy(counts, exposure)
+            with cp.cuda.using_allocator(pool.malloc):
+                actual = fit_cox_reid_offset_batch_cupy(counts, exposure)
+            assert actual == expected
+        cp.cuda.get_current_stream().synchronize()
+        assert pool.used_bytes() == 0
+
+
 def test_fused_digamma_matches_both_cpu_branches(cupy_device):
     from cupyx.scipy.special import digamma
 

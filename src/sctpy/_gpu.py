@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any, NamedTuple
 
@@ -257,6 +258,74 @@ class _CupyRootResult(NamedTuple):
     host_synchronizations: int
 
 
+class _WorkspaceMismatch(Exception):
+    """The warmed score and captured score requested different scratch buffers."""
+
+
+def _repeat_bisection(cp: Any, step: Callable[[], None], iterations: int) -> None:
+    """Record one warmed step. Execute all iterations on the caller's stream."""
+    allocate = cp.cuda.get_allocator()
+    caller = cp.cuda.get_current_stream()
+    workspace: list[tuple[int, Any]] = []
+
+    def reserve(size: int) -> Any:
+        pointer = allocate(size)
+        workspace.append((size, pointer))
+        return pointer
+
+    # The warmup is the first real step. Only the final in-place update
+    # writes root state, after the score has allocated all its temporaries.
+    try:
+        with cp.cuda.using_allocator(reserve):
+            step()
+    except cp.cuda.memory.OutOfMemoryError:
+        workspace.clear()
+    else:
+        iterations -= 1
+    if not workspace:
+        for _ in range(iterations):
+            step()
+        return
+    buffers = iter(workspace)
+
+    def reuse(size: int) -> Any:
+        expected, pointer = next(buffers, (-1, None))
+        if size != expected:
+            raise _WorkspaceMismatch
+        return pointer
+
+    # Only record on a private stream. All execution uses the caller's stream.
+    try:
+        with (
+            cp.cuda.Stream(non_blocking=True) as recorder,
+            cp.cuda.using_allocator(reuse),
+        ):
+            recorder.begin_capture()
+            try:
+                step()
+            finally:
+                graph = recorder.end_capture()
+        if next(buffers, None) is not None:
+            raise _WorkspaceMismatch
+    except _WorkspaceMismatch:
+        graph = None
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        # CUDA not supported, stream capture unsupported or invalidated.
+        if exc.status not in (801, 900, 901):
+            raise
+        graph = None
+    if graph is None:
+        # No captured work has run. Never retry a launch after updating roots.
+        workspace.clear()
+        for _ in range(iterations):
+            step()
+        return
+    # The graph references raw pointers. Hold the scratch through the final
+    # launch. Its pool reuses released storage in caller-stream order.
+    for _ in range(iterations):
+        graph.launch(stream=caller)
+
+
 def _dispersion_roots_cupy(
     cp: Any, digamma: Any, counts: Any, mu: Any, initial_dispersion: Any
 ) -> _CupyRootResult:
@@ -297,15 +366,33 @@ def _dispersion_roots_cupy(
     upper = cp.log(upper_dispersion)
     advance = _bisection_kernel(cp)
     midpoint = 0.5 * (lower + upper)
-    for _ in range(48):
-        score = _cox_reid_score_cupy(cp, digamma, midpoint, counts, mu)
-        lower, upper, midpoint = advance(lower, upper, midpoint, score, bracketed)
+    iterations = 48
+    # Bound each retained float64 matrix to 2 MiB. Keep foreign allocators
+    # on the eager path rather than assuming stream-ordered buffer reuse.
+    if (
+        not cp.cuda.runtime.is_hip
+        and counts.size <= 1 << 18
+        and counts.flags.c_contiguous
+        and mu.flags.c_contiguous
+        and type(getattr(cp.cuda.get_allocator(), "__self__", None))
+        is cp.cuda.MemoryPool
+    ):
+
+        def step() -> None:
+            score = _cox_reid_score_cupy(cp, digamma, midpoint, counts, mu)
+            advance(lower, upper, midpoint, score, bracketed, lower, upper, midpoint)
+
+        _repeat_bisection(cp, step, iterations)
+    else:
+        for _ in range(iterations):
+            score = _cox_reid_score_cupy(cp, digamma, midpoint, counts, mu)
+            lower, upper, midpoint = advance(lower, upper, midpoint, score, bracketed)
 
     dispersion = cp.exp(midpoint)
     dispersion = cp.where(poisson, 0.0, dispersion)
     dispersion = cp.where(ceiling, _DISPERSION_CEILING, dispersion)
     theta = cp.where(dispersion == 0.0, cp.inf, 1.0 / dispersion)
-    root_iterations = bracketed.astype(cp.int64) * 48
+    root_iterations = bracketed.astype(cp.int64) * iterations
     return _CupyRootResult(
         theta,
         poisson,
