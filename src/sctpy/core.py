@@ -638,6 +638,39 @@ def _residuals_and_summary(
     )
 
 
+def _fit_two_batches(
+    counts: CountMatrix,
+    genes: np.ndarray,
+    exposure: np.ndarray,
+    batch_size: int,
+) -> list[tuple[int, GeneFit]]:
+    """Slice rows on the caller and collect at most two outstanding fits in order."""
+    from collections import deque
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    depth = exposure.view()
+    depth.flags.writeable = False
+    pending: deque[tuple[np.ndarray, Future[list[GeneFit]]]] = deque()
+    fits: list[tuple[int, GeneFit]] = []
+
+    def collect() -> None:
+        indices, future = pending.popleft()
+        fits.extend(zip(map(int, indices), future.result(), strict=True))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for start in range(0, genes.size, batch_size):
+            if len(pending) == 2:
+                collect()
+            rows = genes[start : start + batch_size]
+            block = dense_gene_block(counts, rows)
+            block.flags.writeable = False
+            pending.append((rows, pool.submit(fit_cox_reid_offset_batch, block, depth)))
+            del block
+        while pending:
+            collect()
+    return fits
+
+
 def fit_transform(
     counts: object,
     *,
@@ -650,8 +683,15 @@ def fit_transform(
     corrected_umi_depth: float | None = None,
     batch: object | None = None,
     covariates: object | None = None,
+    cox_reid_workers: int = 1,
 ) -> SCTResult:
-    """Fit the documented SCT v2 core and return configured Pearson residuals."""
+    """Fit the documented SCT v2 core and return configured Pearson residuals.
+
+    Set ``cox_reid_workers=2`` to fit two NumPy Cox-Reid batches concurrently.
+    This requires batched fitting and can increase peak memory use. The default
+    is one worker. Fits with at most one batch or a custom NumPy floating-point
+    error policy run on the calling thread.
+    """
     total_start = perf_counter()
     timing: dict[str, float] = {}
     if corrected_umi_depth is not None and not return_corrected_umi:
@@ -665,6 +705,14 @@ def fit_transform(
     if covariates is not None:
         raise NotImplementedError("additional covariates are not implemented")
     resolved_config = config if config is not None else SCTConfig()
+    if type(cox_reid_workers) is not int or cox_reid_workers not in (1, 2):
+        raise ValueError("cox_reid_workers must be 1 or 2")
+    if cox_reid_workers == 2 and (
+        resolved_config.fit_method != "cox_reid"
+        or resolved_config.cox_reid_batch_size is None
+        or resolved_config.cox_reid_backend != "numpy"
+    ):
+        raise ValueError("two workers require batched NumPy Cox-Reid fitting")
     stage_start = perf_counter()
     counts_gxc, checked_genes, checked_cells, library_size = prepare_counts_with_depths(
         counts,
@@ -756,6 +804,20 @@ def fit_transform(
     fit_candidates = selected_genes[step1_candidate[selected_genes]]
     gene_fits: list[tuple[int, GeneFit]] = []
     if (
+        cox_reid_workers == 2
+        and resolved_config.cox_reid_batch_size is not None
+        and fit_candidates.size > resolved_config.cox_reid_batch_size
+        and np.geterrcall() is None
+        and np.geterr()
+        == {"over": "warn", "under": "ignore", "invalid": "warn", "divide": "warn"}
+    ):
+        gene_fits = _fit_two_batches(
+            fit_counts,
+            fit_candidates,
+            fit_library_size,
+            resolved_config.cox_reid_batch_size,
+        )
+    elif (
         resolved_config.fit_method == "cox_reid"
         and resolved_config.cox_reid_batch_size is not None
     ):

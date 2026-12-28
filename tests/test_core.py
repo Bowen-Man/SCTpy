@@ -412,3 +412,85 @@ def test_genes_below_min_cells_are_visible_and_excluded() -> None:
     assert result.fit_status[-1] == "insufficient_cells"
     assert np.all(np.isnan(result.residuals[-1]))
     assert result.hvg_rank[-1] == -1
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_two_workers_collect_in_gene_order(monkeypatch, fail):
+    from threading import Event, current_thread
+
+    from sctpy import core
+
+    counts, genes, cells = _overdispersed_fixture()
+    matrix = sparse.csr_matrix(counts)
+    config = SCTConfig.r_v2(n_genes=None, n_cells=None, cox_reid_batch_size=5)
+    options = dict(gene_names=genes, cell_names=cells, config=config)
+    expected = fit_transform(matrix, **options)
+    solver = core.fit_cox_reid_offset_batch
+    finished = Event()
+    workers = {}
+
+    def solve(block, exposure):
+        workers[len(block)] = current_thread()
+        assert not block.flags.writeable and not exposure.flags.writeable
+        if len(block) == 5:
+            assert finished.wait(timeout=10)
+            if fail:
+                raise RuntimeError("first batch failed")
+        fits = solver(block, exposure)
+        if len(block) == 3:
+            finished.set()
+        return fits
+
+    monkeypatch.setattr(core, "fit_cox_reid_offset_batch", solve)
+    if fail:
+        with pytest.raises(RuntimeError, match="first batch failed"):
+            fit_transform(matrix, **options, cox_reid_workers=2)
+    else:
+        actual = fit_transform(matrix, **options, cox_reid_workers=2)
+        assert actual.selection == expected.selection
+        assert_array_equal(actual.raw_theta, expected.raw_theta)
+        assert_array_equal(actual.residuals, expected.residuals)
+        assert_array_equal(actual.hvg_order, expected.hvg_order)
+    assert workers[5] is not workers[3]
+    assert all(not thread.is_alive() for thread in workers.values())
+
+
+@pytest.mark.parametrize("batch_size", [5, 64])
+def test_two_workers_keep_caller_error_policy(monkeypatch, batch_size):
+    from sctpy import core
+
+    counts, genes, cells = _overdispersed_fixture()
+
+    def fail_if_parallel(*args):
+        pytest.fail("Unexpected parallel dispatch")
+
+    monkeypatch.setattr(core, "_fit_two_batches", fail_if_parallel)
+    with np.errstate(under="warn" if batch_size == 5 else "ignore"):
+        fit_transform(
+            counts,
+            gene_names=genes,
+            cell_names=cells,
+            config=SCTConfig.r_v2(cox_reid_batch_size=batch_size),
+            cox_reid_workers=2,
+        )
+
+
+@pytest.mark.parametrize(
+    ("config", "workers"),
+    [
+        (SCTConfig(), 2),
+        (SCTConfig.r_v2(cox_reid_batch_size=None), 2),
+        (SCTConfig.r_v2(cox_reid_backend="cupy"), 2),
+        *((SCTConfig.r_v2(), value) for value in (0, 3, True, 1.0, None)),
+    ],
+)
+def test_invalid_cox_reid_workers(config, workers):
+    counts, genes, cells = _overdispersed_fixture()
+    with pytest.raises(ValueError, match="workers"):
+        fit_transform(
+            counts,
+            gene_names=genes,
+            cell_names=cells,
+            config=config,
+            cox_reid_workers=workers,
+        )
