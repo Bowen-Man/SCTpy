@@ -90,3 +90,33 @@ def standardize(
             raw[i, j] = residual
             clipped[i, j] = lo if residual < lo else hi if residual > hi else residual
     return raw, clipped
+
+
+@njit(
+    boundscheck=True, fastmath=False, parallel=False, cache=False, error_model="numpy"
+)
+def update_observed(
+    rows: np.ndarray,
+    ptr: np.ndarray,
+    cols: np.ndarray,
+    data: np.ndarray,
+    rate: np.ndarray,
+    depth: np.ndarray,
+    phi: np.ndarray,
+    floor: float,
+    lo: float,
+    hi: float,
+    raw: np.ndarray,
+    clipped: np.ndarray,
+) -> None:
+    """Replace zero-count residuals at stored positions of validated CSR rows."""
+    for i in range(rows.size):
+        row = rows[i]
+        for j in range(ptr[row], ptr[row + 1]):
+            col = cols[j]
+            mu = rate[i] * depth[col]
+            sd = np.sqrt(mu + (mu * mu) * phi[i])
+            den = sd if sd > floor else floor
+            residual = ((0.0 + data[j]) - mu) / den
+            raw[i, col] = residual
+            clipped[i, col] = lo if residual < lo else hi if residual > hi else residual

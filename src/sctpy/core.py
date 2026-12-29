@@ -433,17 +433,38 @@ def _residuals_and_summary(
         lo, hi = depth_bins
         model_depth = working_library_size[np.concatenate((lo, hi))]
         depth_bins = np.arange(lo.size), np.arange(lo.size, lo.size + hi.size)
+    zero_block = None
     if use_pack:
         from ._pack import pack
 
         capacity = min(block_size, host_indices.size)
+        if use_standardization:
+            assert isinstance(counts_gxc, sparse.csr_matrix)
+            data = counts_gxc.data
+            if data.flags.c_contiguous and data.flags.aligned:
+                ptr = counts_gxc.indptr
+                stored = ptr[host_indices + 1] - ptr[host_indices]
+                # Limit the two float64 reads and writes plus each column index
+                # to the bytes of one full Pearson scan over the modeled rows.
+                traffic = (4 * data.itemsize + counts_gxc.indices.itemsize) * int(
+                    stored.sum(dtype=np.int64)
+                )
+                if traffic < data.itemsize * int(host_indices.size) * cells:
+                    from ._pack import update_observed
+
+                    zero_block = np.zeros((capacity, cells), dtype=np.float64)
+                del stored
         lengths = np.empty(capacity, dtype=np.int64)
         out_col = np.empty(capacity * cells, dtype=np.int32)
         out_val = np.empty(capacity * cells, dtype=np.int64)
 
     for start in range(0, host_indices.size, block_size):
         indices = host_indices[start : start + block_size]
-        observed_float64 = dense_gene_block(counts_gxc, indices)
+        observed_float64 = (
+            dense_gene_block(counts_gxc, indices)
+            if zero_block is None
+            else zero_block[: indices.size]
+        )
         observed = observed_float64.astype(working_dtype, copy=False)
         block_intercept = intercept[indices].astype(working_dtype, copy=False)
         model_rate = np.exp(block_intercept[:, None])
@@ -467,6 +488,22 @@ def _residuals_and_summary(
                 clip_range[0],
                 clip_range[1],
             )
+            if zero_block is not None:
+                assert isinstance(counts_gxc, sparse.csr_matrix)
+                update_observed(
+                    indices,
+                    counts_gxc.indptr,
+                    counts_gxc.indices,
+                    counts_gxc.data,
+                    model_rate.ravel(),
+                    working_library_size,
+                    inverse_theta,
+                    standard_deviation_floor,
+                    clip_range[0],
+                    clip_range[1],
+                    pearson,
+                    block,
+                )
             # Keep the original variance reduction and its full-width scratch.
             denominator = np.empty_like(observed)
         else:
@@ -612,7 +649,9 @@ def _residuals_and_summary(
             if (
                 pearson is None
                 or np.geterr()["under"] != "ignore"
-                or not np.all(np.isfinite(pearson))
+                # With bounded_host and use_pack, mu < 2**249 and the
+                # denominator is at least 2**-64. Both residual paths are finite.
+                or (zero_block is None and not np.all(np.isfinite(pearson)))
             ):
                 if use_standardization:
                     # A nonfinite result violates the kernel's bounded-input contract.

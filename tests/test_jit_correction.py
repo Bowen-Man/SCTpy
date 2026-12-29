@@ -223,3 +223,47 @@ def test_standardize_preserves_depth_bins_and_fallbacks(monkeypatch, jit_pack):
         for left, right in zip(actual[2:], expected[2:], strict=True):
             assert_array_equal(left, right)
     assert calls == [counts.shape]
+
+
+def test_sparse_standardization_uses_only_modeled_rows(monkeypatch, jit_pack):
+    update = jit_pack.update_observed
+    calls = []
+
+    def track(rows, *args):
+        calls.append(rows.tolist())
+        return update(rows, *args)
+
+    monkeypatch.setattr(jit_pack, "update_observed", track)
+    # Eight stored values cost exactly one scan for either index width.
+    for dtype, cells in ((np.int32, 9), (np.int64, 10)):
+        for stored in (7, 8):
+            counts = np.zeros((5, cells))
+            counts[1] = 1.0
+            counts[4, :stored] = np.arange(1, stored + 1)
+            source = sparse.csr_matrix(counts)
+            source.indices = source.indices.astype(dtype)
+            source.indptr = source.indptr.astype(dtype)
+            for buf in (source.data, source.indices, source.indptr):
+                buf.flags.writeable = False
+            options = dict(
+                library_size=np.arange(1.0, cells + 1),
+                eligible=np.array([True, False, True, True, True]),
+                intercept=np.linspace(-4.0, 0.0, 5),
+                theta=np.array([1.0, 1.0, np.inf, 2.0**55, 1.0]),
+                clip_range=(-1.0, 1.0),
+                standard_deviation_floor=0.2,
+                block_size=3,
+                store_residuals=False,
+                residual_dtype="float64",
+                corrected_umi_depth=2.0,
+            )
+            calls.clear()
+            expected = core._residuals_and_summary(counts, **options)
+            actual = core._residuals_and_summary(source, jit_correction=True, **options)
+            assert calls == ([[0, 2, 3], [4]] if stored == 7 else [])
+            assert actual[1].has_canonical_format
+            for key in ("data", "indices", "indptr"):
+                assert_array_equal(getattr(actual[1], key), getattr(expected[1], key))
+            for left, right in zip(actual[2:], expected[2:], strict=True):
+                assert_array_equal(left, right)
+            assert_array_equal(source.toarray(), counts)
