@@ -11,6 +11,7 @@ fit_transform(
     counts, *, gene_names, cell_names, matrix_orientation="genes_by_cells",
     config=None, selection=None, return_corrected_umi=False,
     corrected_umi_depth=None, batch=None, covariates=None,
+    cox_reid_workers=1, jit_correction=False, jit_offset=False, jit_input=False,
 ) -> SCTResult
 ```
 
@@ -25,6 +26,15 @@ fit_transform(
 | `return_corrected_umi` | Whether to reconstruct corrected counts. |
 | `corrected_umi_depth` | Positive fixed target depth; `None` uses the median input library size. Requires `return_corrected_umi=True`. |
 | `batch`, `covariates` | Reserved arguments. Non-`None` values are unsupported in this release. |
+| `cox_reid_workers` | Use 1 or 2 workers. Two workers require batched NumPy Cox–Reid fitting and may increase memory use. |
+| `jit_correction` | Accelerate residual summaries and corrected counts for large sparse NumPy v2 fits with float64 summaries and `return_corrected_umi=True`. With two workers this also requires successful JIT input preparation. |
+| `jit_offset` | Compile host-side offset score calculations for CuPy fitting. |
+| `jit_input` | Fuse v2 input checks and row statistics for eligible genes × cells CSR matrices with contiguous int32 values, indices and row pointers. |
+
+The JIT options use the `sct-python[jit]` extra with NumPy 2 and add compilation
+time on first use. Unsupported layouts use the standard path. The array API
+exposes these options directly. For AnnData, see the
+[sparse layer example](../README.md#optional-acceleration-for-sparse-counts).
 
 Fitting selections limit parameter-estimation work. Results retain the input gene
 and cell identities. Ineligible genes have NaN residuals and HVG ranks. Sparse

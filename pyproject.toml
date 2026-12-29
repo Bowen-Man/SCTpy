@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sct-python"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "SCTransform normalization for Python with optional GPU fitting"
 readme = "README.md"
 requires-python = ">=3.10"
