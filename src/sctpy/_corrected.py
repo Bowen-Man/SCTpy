@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 from scipy import sparse
 
@@ -121,3 +123,66 @@ def corrected_csr_block(
     order[kept] = np.arange(len(kept))
     order[remaining] = np.arange(len(kept), len(rows))
     return combined[order]
+
+
+class _RowModel(NamedTuple):
+    rate: np.ndarray
+    inverse_theta: np.ndarray
+    target_mu: np.ndarray
+    target_variance: np.ndarray
+    keep_support: np.ndarray
+
+
+def _row_model(
+    rows: np.ndarray,
+    block_size: int,
+    intercept: np.ndarray,
+    theta: np.ndarray,
+    depth: np.ndarray,
+    bins: tuple[np.ndarray, np.ndarray],
+    target: float,
+    floor: float,
+) -> _RowModel:
+    """Cache the model at bin endpoints for the sparse summary kernel."""
+    rate = np.empty(rows.size)
+    inverse_theta = np.zeros(rows.size)
+    target_mu = np.empty(rows.size)
+    target_variance = np.empty(rows.size)
+    keep = np.empty(rows.size, dtype=bool)
+    # Preserve the original exp call sizes and bound each endpoint array to 1 MiB.
+    for start in range(0, rows.size, block_size):
+        part = slice(start, start + block_size)
+        rate[part] = np.exp(intercept[rows[part], None]).ravel()
+    limit = (1 << 17) // depth.size
+    for start in range(0, rows.size, limit):
+        part = slice(start, start + limit)
+        phi = inverse_theta[part]
+        values = theta[rows[part]]
+        finite = np.isfinite(values)
+        phi[finite] = 1.0 / values[finite]
+        r = rate[part, None]
+        mu = r * depth[None, :]
+        sd = mu**2
+        sd *= phi[:, None]
+        np.add(mu, sd, out=sd)
+        np.sqrt(sd, out=sd)
+        mean = r * target
+        variance = mean + mean**2 * phi[:, None]
+        keep[part] = zero_preserving_rows(bins, r, phi, mu, sd, mean, variance, floor)
+        target_mu[part] = mean.ravel()
+        target_variance[part] = variance.ravel()
+    return _RowModel(rate, inverse_theta, target_mu, target_variance, keep)
+
+
+def _compact_buffers(
+    buffers: tuple[np.ndarray, np.ndarray], used: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Release unused CSR capacity without invalidating outstanding views."""
+    if not used:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int64)
+    try:
+        buffers[0].resize((used,))
+        buffers[1].resize((used,))
+    except (ValueError, MemoryError):
+        return buffers[0][:used].copy(), buffers[1][:used].copy()
+    return buffers

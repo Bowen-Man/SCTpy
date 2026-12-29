@@ -10,7 +10,13 @@ from typing import Literal
 import numpy as np
 from scipy import sparse
 
-from ._corrected import corrected_csr_block, corrected_depth_bins, zero_preserving_rows
+from ._corrected import (
+    _compact_buffers,
+    _row_model,
+    corrected_csr_block,
+    corrected_depth_bins,
+    zero_preserving_rows,
+)
 from ._fit import (
     FitMethod,
     GeneFit,
@@ -433,6 +439,9 @@ def _residuals_and_summary(
         lo, hi = depth_bins
         model_depth = working_library_size[np.concatenate((lo, hi))]
         depth_bins = np.arange(lo.size), np.arange(lo.size, lo.size + hi.size)
+    model = None
+    direct: tuple[np.ndarray, np.ndarray] | None = None
+    cursor = 0
     zero_block = None
     if use_pack:
         from ._pack import pack
@@ -444,19 +453,35 @@ def _residuals_and_summary(
             if data.flags.c_contiguous and data.flags.aligned:
                 ptr = counts_gxc.indptr
                 stored = ptr[host_indices + 1] - ptr[host_indices]
-                # Limit the two float64 reads and writes plus each column index
-                # to the bytes of one full Pearson scan over the modeled rows.
-                traffic = (4 * data.itemsize + counts_gxc.indices.itemsize) * int(
-                    stored.sum(dtype=np.int64)
-                )
+                reserve = int(stored.sum(dtype=np.int64))
+                del stored
+                # The modeled rows must cost less to patch than a full Pearson scan.
+                traffic = (4 * data.itemsize + counts_gxc.indices.itemsize) * reserve
                 if traffic < data.itemsize * int(host_indices.size) * cells:
                     from ._pack import update_observed
 
                     zero_block = np.zeros((capacity, cells), dtype=np.float64)
-                del stored
         lengths = np.empty(capacity, dtype=np.int64)
         out_col = np.empty(capacity * cells, dtype=np.int32)
         out_val = np.empty(capacity * cells, dtype=np.int64)
+        if zero_block is not None:
+            assert corrected_umi_depth is not None and depth_bins is not None
+            # Keep the block path available if either optional allocation fails.
+            with contextlib.suppress(MemoryError):
+                model = _row_model(
+                    host_indices,
+                    block_size,
+                    intercept,
+                    theta,
+                    model_depth,
+                    depth_bins,
+                    corrected_umi_depth,
+                    standard_deviation_floor,
+                )
+                direct = (
+                    np.empty(reserve, dtype=np.int32),
+                    np.empty(reserve, dtype=np.int64),
+                )
 
     for start in range(0, host_indices.size, block_size):
         indices = host_indices[start : start + block_size]
@@ -466,18 +491,22 @@ def _residuals_and_summary(
             else zero_block[: indices.size]
         )
         observed = observed_float64.astype(working_dtype, copy=False)
-        block_intercept = intercept[indices].astype(working_dtype, copy=False)
-        model_rate = np.exp(block_intercept[:, None])
-        mu = model_rate * model_depth[None, :]
-        inverse_theta = np.zeros(indices.size, dtype=working_dtype)
-        finite_theta = np.isfinite(theta[indices])
-        inverse_theta[finite_theta] = 1.0 / theta[indices[finite_theta]].astype(
-            working_dtype, copy=False
-        )
-        variance = mu**2
-        variance *= inverse_theta[:, None]
-        np.add(mu, variance, out=variance)
-        model_standard_deviation = np.sqrt(variance, out=variance)
+        if model is not None:
+            sl = slice(start, start + indices.size)
+            model_rate, inverse_theta = model.rate[sl, None], model.inverse_theta[sl]
+        else:
+            block_intercept = intercept[indices].astype(working_dtype, copy=False)
+            model_rate = np.exp(block_intercept[:, None])
+            mu = model_rate * model_depth[None, :]
+            inverse_theta = np.zeros(indices.size, dtype=working_dtype)
+            finite_theta = np.isfinite(theta[indices])
+            inverse_theta[finite_theta] = 1.0 / theta[indices[finite_theta]].astype(
+                working_dtype, copy=False
+            )
+            variance = mu**2
+            variance *= inverse_theta[:, None]
+            np.add(mu, variance, out=variance)
+            model_standard_deviation = np.sqrt(variance, out=variance)
         if use_standardization:
             pearson, block = standardize(
                 observed,
@@ -594,7 +623,11 @@ def _residuals_and_summary(
         if residuals is not None:
             residuals[indices] = block
 
-        if corrected_umi_depth is not None:
+        if model is not None:
+            target_mu = model.target_mu[sl]
+            target_variance = model.target_variance[sl]
+            keep_support: np.ndarray | None = model.keep_support[sl]
+        elif corrected_umi_depth is not None:
             if working_dtype == np.dtype(np.float64):
                 corrected_mu = mu
                 corrected_standard_deviation = model_standard_deviation
@@ -680,11 +713,21 @@ def _residuals_and_summary(
             ):
                 del mu, corrected_mu, variance, model_standard_deviation
                 del denominator, corrected_standard_deviation
+
+        if corrected_umi_depth is not None:
+            assert pearson is not None
             if use_pack and keep_support is not None:
                 assert isinstance(counts_gxc, sparse.csr_matrix)
                 assert corrected_row_nnz is not None
                 # The depth-bin check verified CSR order and uniqueness. Even an
                 # uncertified row emits at most one entry per original column.
+                # Stored counts are a capacity hint. Only write directly if even a
+                # completely dense block fits in the remaining output space.
+                room = direct[0].size - cursor if direct is not None else 0
+                if direct is not None and room >= pearson.size:
+                    cols, vals = direct[0][cursor:], direct[1][cursor:]
+                else:
+                    cols, vals = out_col, out_val
                 used, issue = pack(
                     pearson,
                     target_mu.ravel(),
@@ -694,9 +737,10 @@ def _residuals_and_summary(
                     counts_gxc.indptr,
                     counts_gxc.indices,
                     lengths,
-                    out_col,
-                    out_val,
+                    cols,
+                    vals,
                 )
+                del cols, vals
                 if issue == 2:
                     raise OverflowError(
                         "corrected UMI calculation produced non-finite values"
@@ -704,6 +748,19 @@ def _residuals_and_summary(
                 if issue:
                     raise OverflowError("corrected UMI values exceed int64 range")
                 corrected_row_nnz[indices] = lengths[: indices.size]
+                if direct is not None:
+                    if used <= room:
+                        if room < pearson.size:
+                            direct[0][cursor : cursor + used] = out_col[:used]
+                            direct[1][cursor : cursor + used] = out_val[:used]
+                        cursor += used
+                        continue
+                    # A new nonzero can consume the reserve. Keep the completed
+                    # prefix and let the ordinary block assembler finish.
+                    if cursor:
+                        corrected_columns.append(direct[0][:cursor])
+                        corrected_values.append(direct[1][:cursor])
+                    direct = None
                 corrected_columns.append(out_col[:used].copy())
                 corrected_values.append(out_val[:used].copy())
                 continue
@@ -744,23 +801,29 @@ def _residuals_and_summary(
     hvg_rank = np.full(genes, -1, dtype=np.int64)
     hvg_rank[hvg_order] = np.arange(hvg_order.size, dtype=np.int64)
     if corrected_row_nnz is not None:
-        if corrected_values:
+        if corrected_values or direct is not None:
             indptr = np.empty(genes + 1, dtype=np.int64)
             indptr[0] = 0
             np.cumsum(corrected_row_nnz, out=indptr[1:])
-            # Release each completed block as we fill the final CSR buffers.
             nnz = int(indptr[-1])
-            wide = max(genes, cells, nnz) > np.iinfo(np.int32).max
-            data = np.empty(nnz, dtype=np.int64)
-            columns = (
-                np.empty(nnz, dtype=np.int64) if wide else np.empty(nnz, dtype=np.int32)
-            )
-            stop = nnz
-            while corrected_values:
-                start = stop - corrected_values[-1].size
-                data[start:stop] = corrected_values.pop()
-                columns[start:stop] = corrected_columns.pop()
-                stop = start
+            if direct is not None:
+                assert not corrected_values and cursor == nnz
+                columns, data = _compact_buffers(direct, nnz)
+            else:
+                # Release each completed block as we fill the final CSR buffers.
+                wide = max(genes, cells, nnz) > np.iinfo(np.int32).max
+                data = np.empty(nnz, dtype=np.int64)
+                columns = (
+                    np.empty(nnz, dtype=np.int64)
+                    if wide
+                    else np.empty(nnz, dtype=np.int32)
+                )
+                stop = nnz
+                while corrected_values:
+                    start = stop - corrected_values[-1].size
+                    data[start:stop] = corrected_values.pop()
+                    columns[start:stop] = corrected_columns.pop()
+                    stop = start
             corrected_umi = sparse.csr_matrix(
                 (data, columns, indptr),
                 shape=(genes, cells),

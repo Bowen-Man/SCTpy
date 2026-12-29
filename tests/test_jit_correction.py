@@ -267,3 +267,66 @@ def test_sparse_standardization_uses_only_modeled_rows(monkeypatch, jit_pack):
             for left, right in zip(actual[2:], expected[2:], strict=True):
                 assert_array_equal(left, right)
             assert_array_equal(source.toarray(), counts)
+
+
+@pytest.mark.parametrize(
+    ("case", "nnz"), [("grow", 55), ("shrink", 45), ("empty", 0), ("no_cache", 54)]
+)
+def test_sparse_correction_capacity(monkeypatch, jit_pack, case, nnz):
+    counts = np.zeros((9, 32))
+    counts[:, :6] = 1.0
+    source = sparse.csr_matrix(counts)
+    depth = np.ones(32)
+    rate = np.ones(9)
+    if case == "grow":
+        depth[-1] = 0.0  # Only the last row rounds this implicit zero up.
+        rate[:-1] = 0.1
+    elif case == "shrink":
+        depth[5] = 16.0
+    elif case == "empty":
+        rate[:] = 0.1
+    options = dict(
+        library_size=depth,
+        eligible=np.ones(9, dtype=bool),
+        intercept=np.log(rate),
+        theta=np.full(9, np.inf),
+        clip_range=(-1.0, 1.0),
+        standard_deviation_floor=0.2,
+        block_size=1,
+        store_residuals=False,
+        residual_dtype="float64",
+        corrected_umi_depth=0.01 if case == "empty" else 1.0,
+    )
+    expected = core._residuals_and_summary(counts, **options)
+    model = core._row_model
+    pack = jit_pack.pack
+    calls = []
+    held = []
+
+    def build(*args):
+        calls.append(True)
+        if case == "no_cache":
+            raise MemoryError
+        return model(*args)
+
+    def track(*args):
+        # Keep only the value view alive so the column buffer can still shrink.
+        if case == "shrink" and not held:
+            held.append(args[-1])
+        return pack(*args)
+
+    monkeypatch.setattr(core, "_row_model", build)
+    monkeypatch.setattr(jit_pack, "pack", track)
+    actual = core._residuals_and_summary(source, jit_correction=True, **options)
+    assert calls == [True]
+    if case == "shrink":
+        assert held[0].base is not None and held[0].size == source.nnz
+    assert actual[1].has_canonical_format and actual[1].nnz == nnz
+    for key in ("data", "indices", "indptr"):
+        result = getattr(actual[1], key)
+        reference = getattr(expected[1], key)
+        assert_array_equal(result, reference)
+        assert result.strides == reference.strides
+    for left, right in zip(actual[2:], expected[2:], strict=True):
+        assert_array_equal(left, right)
+    assert_array_equal(source.toarray(), counts)
