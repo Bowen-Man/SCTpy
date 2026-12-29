@@ -71,6 +71,52 @@ def test_jit_correction_propagates_kernel_errors(monkeypatch, jit_pack):
         _fit(jit_correction=True)
 
 
+def test_two_workers_require_prepared_input_for_jit_correction(monkeypatch, jit_pack):
+    from threading import current_thread
+
+    # Reach the input JIT threshold with eight overdispersed genes.
+    data = np.ones((64, 1024), dtype=np.int32)
+    for i in range(8):
+        data[i, i::8] += 8 + i
+    counts = sparse.csr_matrix(data)
+    options = dict(
+        gene_names=tuple(f"g{i}" for i in range(64)),
+        cell_names=tuple(f"c{i}" for i in range(1024)),
+        config=SCTConfig.r_v2(
+            n_genes=None, n_cells=None, cox_reid_batch_size=5, residual_output="summary"
+        ),
+        cox_reid_workers=2,
+        return_corrected_umi=True,
+        jit_correction=True,
+    )
+    caller = current_thread()
+    workers = []
+    solver = core.fit_cox_reid_offset_batch
+
+    def solve(block, exposure):
+        workers.append(current_thread())
+        return solver(block, exposure)
+
+    def fail(*args):
+        assert current_thread() is caller
+        assert len(workers) == 2
+        assert all(not worker.is_alive() for worker in workers)
+        raise RuntimeError("pack reached")
+
+    expected = fit_transform(counts, **options)
+    actual = fit_transform(counts, jit_input=True, **options)
+    assert_array_equal(actual.corrected_umi.toarray(), expected.corrected_umi.toarray())
+    assert_array_equal(actual.hvg_order, expected.hvg_order)
+    monkeypatch.setattr(jit_pack, "pack", fail)
+    fit_transform(counts, **options)
+    fit_transform(counts.astype(float), jit_input=True, **options)
+    with np.errstate(under="warn"):
+        fit_transform(counts, jit_input=True, **options)
+    monkeypatch.setattr(core, "fit_cox_reid_offset_batch", solve)
+    with pytest.raises(RuntimeError, match="pack reached"):
+        fit_transform(counts, jit_input=True, **options)
+
+
 def test_jit_correction_preserves_mixed_support_and_empty_tail(monkeypatch, jit_pack):
     counts = np.zeros((4, 4))
     counts[0, 0] = 36

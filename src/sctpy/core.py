@@ -797,12 +797,13 @@ def fit_transform(
     error policy run on the calling thread.
 
     Set ``jit_correction=True`` to request single-threaded Numba residual
-    standardization and corrected-count packing. This requires the optional
-    ``sct-python[jit]`` dependency only when used. It
-    applies to large sparse R-v2 fits using NumPy 2, one worker, float64 summary
-    output and ``return_corrected_umi=True``. Smaller inputs (fewer than
-    2**26 modeled gene-cell pairs), custom floating-point policies and
-    unsupported inputs use the standard path. Compilation adds startup
+    standardization and corrected-count packing with ``sct-python[jit]``.
+    This applies to large sparse R-v2 fits using NumPy 2, float64 summary
+    output and ``return_corrected_umi=True``. With ``cox_reid_workers=2``,
+    correction runs on the calling thread after fitting and uses JIT only
+    if ``jit_input=True`` successfully prepared the input. Smaller inputs
+    (fewer than 2**26 modeled gene-cell pairs), custom floating-point policies
+    and unsupported inputs use the standard path. Compilation adds startup
     time and memory use on the first call.
 
     Set ``jit_input=True`` to fuse R-v2 input checks and statistics on the
@@ -1149,7 +1150,7 @@ def fit_transform(
         use_cupy=resolved_config.cox_reid_backend == "cupy",
         jit_correction=(
             jit_correction is True
-            and cox_reid_workers == 1
+            and (cox_reid_workers == 1 or prepared is not None)
             and resolved_config.statistical_mode == "r_v2"
         ),
     )
