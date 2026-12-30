@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 
+from ._corrected import _compact_buffers
 from ._gpu import _import_cupy
 from ._matrix import CountMatrix
 
@@ -235,9 +236,11 @@ class _HostCorrection:
                 total = start
                 del values, cols
             assert total == self.stop
-        else:
-            self.data.resize(self.stop)
-            self.columns.resize(self.stop)
+        elif self.stop < self.data.size:
+            # Transfer ownership so NumPy can shrink in place when safe.
+            buffers = self.columns, self.data
+            del self.columns, self.data
+            self.columns, self.data = _compact_buffers(buffers, self.stop)
         assert self.data.size == self.columns.size == int(ptr[-1])
         return sparse.csr_matrix((self.data, self.columns, ptr), shape=self.shape)
 

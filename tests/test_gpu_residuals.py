@@ -172,6 +172,21 @@ def test_host_correction_preserves_rows_and_integer_counts(capacity, first):
     np.testing.assert_array_equal(result.toarray(), x)
 
 
+def test_host_correction_compacts_with_outstanding_views():
+    writer = gpu._HostCorrection((1, 3), np.array([0]), 4)
+    writer.append(np.array([0, 1]), np.array([2**53 + 1]), np.array([2]))
+    writer.flush()
+    values = writer.data[:]
+    columns = writer.columns[:]
+
+    result = writer.finish()
+
+    assert values.size == columns.size == 4
+    assert result.nnz == 1 and result[0, 2] == 2**53 + 1
+    assert not np.shares_memory(result.data, values)
+    assert not np.shares_memory(result.indices, columns)
+
+
 def test_gpu_summary_rechecks_ties_with_bounded_host_blocks(cupy_device, monkeypatch):
     from sctpy import core
 
