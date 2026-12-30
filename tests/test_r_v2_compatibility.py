@@ -36,8 +36,12 @@ def _assert_error_bounds(
     assert float(metrics["max_absolute_error"]) <= maximum
 
 
-@pytest.mark.parametrize("backend", ["numpy", "cupy"])
-def test_r_v2_small_frozen_correctness_gate(backend, request) -> None:
+@pytest.mark.parametrize(
+    ("backend", "workers"),
+    [("numpy", 1), ("numpy", 2), ("cupy", 1)],
+    ids=["numpy", "numpy-two-workers", "cupy"],
+)
+def test_r_v2_small_frozen_correctness_gate(backend, workers, request) -> None:
     if backend == "cupy":
         request.getfixturevalue("cupy_device")
     provenance = json.loads(PROVENANCE_PATH.read_text(encoding="utf-8"))
@@ -77,6 +81,7 @@ def test_r_v2_small_frozen_correctness_gate(backend, request) -> None:
             ),
             selection=selection,
             return_corrected_umi=True,
+            cox_reid_workers=workers,
         )
 
         eligible_indices = np.flatnonzero(result.eligible_gene)

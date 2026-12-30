@@ -11,6 +11,7 @@ from sctpy._fit import fit_cox_reid_offset_batch
 from sctpy._gpu import (
     _import_cupy,
     _scaled_digamma_kernel,
+    _score_terms_kernel,
     fit_cox_reid_offset_batch_cupy,
 )
 from sctpy.core import SCTConfig
@@ -82,6 +83,56 @@ def test_cupy_roots_match_numpy(cupy_device) -> None:
     )
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_replay_and_workspace_fallback_preserve_steps(cupy_device, mismatch):
+    cp = cupy_device
+    pool = cp.cuda.MemoryPool()
+    stream = cp.cuda.Stream(non_blocking=True)
+    calls = 0
+    with stream, cp.cuda.using_allocator(pool.malloc):
+        counter = cp.zeros(1, dtype=cp.int32)
+        baseline = pool.used_bytes()
+        allocator = cp.cuda.get_allocator()
+
+        def step():
+            nonlocal calls
+            calls += 1
+            size = 2 if mismatch and calls == 2 else 1
+            scratch = cp.empty(size, dtype=cp.int32)
+            cp.add(counter, 1, out=scratch)
+            cp.add(scratch, 0, out=counter)
+
+        _gpu._repeat_bisection(cp, step, 48)
+        assert cp.cuda.get_current_stream() == stream
+        assert cp.cuda.get_allocator() is allocator
+        assert counter.get()[0] == 48
+        assert calls == (49 if mismatch else 2)
+        stream.synchronize()
+        assert pool.used_bytes() == baseline
+
+
+def test_graph_results_match_eager_across_batches(cupy_device):
+    cp = cupy_device
+    pool = cp.cuda.MemoryPool()
+    rng = np.random.default_rng(1911228)
+    exposure = rng.uniform(30, 1000, size=257)
+
+    # Foreign allocators retain eager execution, even when backed by a pool.
+    def custom_allocator(size):
+        return pool.malloc(size)
+
+    with cp.cuda.Stream(non_blocking=True):
+        for scale in (0.1, 3.0):
+            counts = rng.poisson(scale, size=(9, exposure.size)).astype(np.float64)
+            with cp.cuda.using_allocator(custom_allocator):
+                expected = fit_cox_reid_offset_batch_cupy(counts, exposure)
+            with cp.cuda.using_allocator(pool.malloc):
+                actual = fit_cox_reid_offset_batch_cupy(counts, exposure)
+            assert actual == expected
+        cp.cuda.get_current_stream().synchronize()
+        assert pool.used_bytes() == 0
+
+
 def test_fused_digamma_matches_both_cpu_branches(cupy_device):
     from cupyx.scipy.special import digamma
 
@@ -100,6 +151,81 @@ def test_fused_digamma_matches_both_cpu_branches(cupy_device):
         rtol=2e-12,
         atol=2e-12,
     )
+
+
+def test_row_score_and_bisection_preserve_float64_steps(cupy_device):
+    cp = cupy_device
+    rng = np.random.default_rng(188)
+    phi, terms, squares, weights, psi = cp.asarray(np.exp(rng.normal(size=(5, 65))))
+    theta = 1.0 / phi
+    correction = _gpu._COX_REID_CORRECTION
+    actual = _gpu._row_score_kernel(cp)(
+        phi, theta, terms, squares, weights, psi, correction
+    )
+    expected = (
+        theta * terms - psi + (0.5 * phi * correction * squares / (weights + 1e-6))
+    )
+    assert actual.get().tobytes() == expected.get().tobytes()
+
+    lo, hi = -terms, weights
+    mid = 0.5 * (lo + hi)
+    active = cp.arange(phi.size) % 2 == 0
+    actual[:3] = cp.asarray([0.0, -1.0, cp.nan])
+    updated = _gpu._bisection_kernel(cp)(lo, hi, mid, actual, active)
+    positive = (actual > 0.0) & active
+    lower = cp.where(positive, mid, lo)
+    upper = cp.where((~positive) & active, mid, hi)
+    for result, ref in zip(updated, (lower, upper, 0.5 * (lower + upper)), strict=True):
+        assert result.get().tobytes() == ref.get().tobytes()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_reported_objective_matches_optimizer(dtype):
+    from sctpy._fit import _cox_reid_objective, _negative_log_likelihood_and_gradient
+
+    log_depth = np.log(np.asarray([13, 17, 213, 4810, 6071], dtype=dtype))
+    counts = np.asarray([1, 0, 3, 4, 32], dtype=dtype)
+    intercept, theta = -4.2345, 3.7654
+    expected, _ = _negative_log_likelihood_and_gradient(
+        np.array([intercept, np.log(theta)]), counts, log_depth
+    )
+    actual = _cox_reid_objective(
+        counts, np.exp(intercept + log_depth), intercept, theta, log_depth
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_score_terms_preserve_rounding(cupy_device, dtype):
+    cp = cupy_device
+    cutoffs = np.array([1e-10, 1e-4, 1.0], dtype=dtype)
+    values = np.concatenate(
+        (
+            np.array([-0.0, 0.0, np.finfo(dtype).tiny], dtype=dtype),
+            np.nextafter(cutoffs, dtype(0.0)),
+            cutoffs,
+            np.nextafter(cutoffs, dtype(np.inf)),
+        )
+    )
+    mu = cp.tile(cp.repeat(cp.asarray(values), 2), (3, 1))[:, ::2]
+    phi = cp.asarray([[1.0], [0.25], [1.3]], dtype=dtype)
+    theta = 1.0 / phi
+    counts = cp.zeros_like(mu)
+    counts[1:] = cp.arange(mu.shape[1], dtype=dtype)
+    x = mu * phi
+    suggestion = cp.log1p(x) - mu / (mu + theta)
+    upper = x**2 / (1.0 + x)
+    lower = x**2 * (1.0 / (1.0 + x) - 0.5)
+    value = cp.where(
+        x < 1e-10,
+        lower,
+        cp.where(x < 1e-4, cp.clip(suggestion, lower, upper), suggestion),
+    )
+    expected = value + counts / (mu + theta), mu / (1.0 + phi * mu)
+    terms = _score_terms_kernel(cp)(mu, counts, phi, theta)
+    for actual, reference in zip(terms, expected, strict=True):
+        assert actual.dtype == reference.dtype == dtype
+        assert actual.get().tobytes() == reference.get().tobytes()
 
 
 @pytest.mark.parametrize(

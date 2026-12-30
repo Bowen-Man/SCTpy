@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -37,21 +36,27 @@ def _normal_derivative_functional(
 
     total = 0.0
     normalizer = 1.0 / np.sqrt(2.0 * np.pi)
+    # Form terms in cache-sized tiles but sum the same complete blocks.
+    tile = max(1, (1 << 15) // max(1, x.size))
+    terms = np.empty((min(block_size, x.size), x.size), dtype=np.float64)
     for start in range(0, x.size, block_size):
         stop = min(start + block_size, x.size)
-        u = (x[start:stop, None] - x[None, :]) / bandwidth
-        squared = u * u
-        density = normalizer * np.exp(-0.5 * squared)
-        if order == 4:
-            polynomial = squared * squared - 6.0 * squared + 3.0
-        else:
-            polynomial = (
-                squared * squared * squared
-                - 15.0 * squared * squared
-                + 45.0 * squared
-                - 15.0
-            )
-        total += float(np.sum(polynomial * density, dtype=np.float64))
+        for first in range(start, stop, tile):
+            last = min(first + tile, stop)
+            squared = (x[first:last, None] - x[None, :]) / bandwidth
+            np.square(squared, out=squared)
+            density = normalizer * np.exp(-0.5 * squared)
+            if order == 4:
+                polynomial = squared * squared - 6.0 * squared + 3.0
+            else:
+                polynomial = (
+                    squared * squared * squared
+                    - 15.0 * squared * squared
+                    + 45.0 * squared
+                    - 15.0
+                )
+            np.multiply(polynomial, density, out=terms[first - start : last - start])
+        total += float(np.sum(terms[: stop - start], dtype=np.float64))
 
     denominator = x.size * (x.size - 1) * bandwidth ** (order + 1)
     value = total / denominator
@@ -122,7 +127,15 @@ def sheather_jones_bandwidth(x: np.ndarray, *, adjust: float) -> float:
     else:
         return initial * adjust
 
-    root = brentq(equation, lower, upper, xtol=max(lower * 1.0e-6, 1.0e-12))
+    def bracketed_equation(point: float) -> float:
+        # Reuse the two quadratic-cost evaluations already made above.
+        if point == lower:
+            return lower_value
+        if point == upper:
+            return upper_value
+        return equation(point)
+
+    root = brentq(bracketed_equation, lower, upper, xtol=max(lower * 1.0e-6, 1.0e-12))
     return float(root * adjust)
 
 
@@ -279,16 +292,32 @@ def gaussian_nadaraya_watson(
     bandwidth: float,
     block_size: int = 512,
 ) -> np.ndarray:
+    return _gaussian_curves(
+        x_train, x_predict, y_train, bandwidth=bandwidth, block_size=block_size
+    )[0]
+
+
+def _gaussian_curves(
+    x_train: np.ndarray,
+    x_predict: np.ndarray,
+    *curves: np.ndarray,
+    bandwidth: float,
+    block_size: int = 512,
+) -> tuple[np.ndarray, ...]:
+    """Share Gaussian weights while keeping each matrix-vector product separate."""
     sigma = bandwidth / _NORMAL_BANDWIDTH_TO_SIGMA
-    output = np.empty_like(x_predict, dtype=np.float64)
+    outputs = tuple(np.empty_like(x_predict, dtype=np.float64) for _ in curves)
     for start in range(0, x_predict.size, block_size):
         stop = min(start + block_size, x_predict.size)
-        distance = (x_predict[start:stop, None] - x_train[None, :]) / sigma
-        log_weights = -0.5 * distance**2
-        log_weights -= np.max(log_weights, axis=1, keepdims=True)
-        weights = np.exp(log_weights)
-        output[start:stop] = (weights @ y_train) / weights.sum(axis=1)
-    return output
+        weights = (x_predict[start:stop, None] - x_train[None, :]) / sigma
+        np.square(weights, out=weights)
+        weights *= -0.5
+        weights -= np.max(weights, axis=1, keepdims=True)
+        np.exp(weights, out=weights)
+        totals = weights.sum(axis=1)
+        for curve, output in zip(curves, outputs, strict=True):
+            output[start:stop] = (weights @ curve) / totals
+    return outputs
 
 
 def r_stats_ksmooth_normal(
@@ -299,24 +328,118 @@ def r_stats_ksmooth_normal(
     bandwidth: float,
 ) -> np.ndarray:
     """Evaluate the public normal-kernel ``stats::ksmooth`` convention."""
+    (output,) = _r_stats_ksmooth_normal_curves(
+        x_train, x_predict, y_train, bandwidth=bandwidth
+    )
+    return output
+
+
+def _r_stats_ksmooth_normal_curves(
+    x_train: np.ndarray,
+    x_predict: np.ndarray,
+    *curves: np.ndarray,
+    bandwidth: float,
+) -> tuple[np.ndarray, ...]:
     if not np.isfinite(bandwidth) or bandwidth <= 0.0:
         raise ValueError("bandwidth must be finite and positive")
+    if len(curves) > 1:
+        limits = np.finfo(np.float64)
+        # Keep per-curve floating-point error order outside the shared path.
+        if (
+            np.geterr()["under"] != "ignore"
+            or not limits.tiny * 4.0 <= bandwidth <= limits.max / 4.0
+            or not all(
+                x.dtype == np.float64 and np.all(np.abs(x) <= limits.max / 4.0)
+                for x in (x_train, x_predict)
+            )
+            or not all(np.all(np.isfinite(y)) for y in curves)
+        ):
+            return tuple(
+                r_stats_ksmooth_normal(x_train, y, x_predict, bandwidth=bandwidth)
+                for y in curves
+            )
+    if (
+        len(curves) == 2
+        and all(
+            type(values) is np.ndarray
+            and values.ndim == 1
+            and values.dtype == np.float64
+            for values in (x_train, x_predict, *curves)
+        )
+        and x_predict.size > 1
+        and all(y.shape == x_train.shape for y in curves)
+        and type(bandwidth) in (float, np.float64)
+        and np.geterr()
+        == {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+    ):
+        # Group by bits to keep the two signed zeros distinct.
+        _, first, inverse = np.unique(
+            x_predict.view(np.uint64), return_index=True, return_inverse=True
+        )
+        if first.size < x_predict.size:
+            order = np.argsort(first)
+            try:
+                with np.errstate(divide="raise", invalid="raise", over="raise"):
+                    predicted = _r_stats_ksmooth_normal_predict(
+                        x_train,
+                        x_predict[first[order]],
+                        curves,
+                        bandwidth=bandwidth,
+                        batch_bounds=True,
+                    )
+            except FloatingPointError:
+                # Replay in the caller's error mode and original order.
+                pass
+            else:
+                positions = np.empty_like(order)
+                positions[order] = np.arange(order.size, dtype=order.dtype)
+                restore = positions[inverse]
+                return tuple(y[restore] for y in predicted)
+    return _r_stats_ksmooth_normal_predict(
+        x_train, x_predict, curves, bandwidth=bandwidth
+    )
+
+
+def _r_stats_ksmooth_normal_predict(
+    x_train: np.ndarray,
+    x_predict: np.ndarray,
+    curves: tuple[np.ndarray, ...],
+    *,
+    bandwidth: float,
+    batch_bounds: bool = False,
+) -> tuple[np.ndarray, ...]:
     order = np.argsort(x_train, kind="stable")
     x_sorted = np.asarray(x_train, dtype=np.float64)[order]
-    y_sorted = np.asarray(y_train, dtype=np.float64)[order]
+    sorted_curves = tuple(np.asarray(y, dtype=np.float64)[order] for y in curves)
+    outputs = tuple(np.empty_like(x_predict, dtype=np.float64) for _ in curves)
+    curve_outputs = tuple(zip(sorted_curves, outputs, strict=True))
     sigma = bandwidth * 0.3706506
     cutoff = 4.0 * sigma
-    output = np.empty_like(x_predict, dtype=np.float64)
+    bounds = None
+    if batch_bounds:
+        bounds = (
+            np.searchsorted(x_sorted, x_predict - cutoff, side="left"),
+            np.searchsorted(x_sorted, x_predict + cutoff, side="right"),
+        )
     for index, point in enumerate(x_predict):
-        start = int(np.searchsorted(x_sorted, point - cutoff, side="left"))
-        stop = int(np.searchsorted(x_sorted, point + cutoff, side="right"))
+        if bounds is None:
+            start = int(np.searchsorted(x_sorted, point - cutoff, side="left"))
+            stop = int(np.searchsorted(x_sorted, point + cutoff, side="right"))
+        else:
+            start, stop = int(bounds[0][index]), int(bounds[1][index])
         if start == stop:
-            output[index] = np.nan
+            for output in outputs:
+                output[index] = np.nan
             continue
         distance = (x_sorted[start:stop] - point) / sigma
         weights = np.exp(-0.5 * distance**2)
-        output[index] = np.dot(weights, y_sorted[start:stop]) / np.sum(weights)
-    return output
+        weight_sum = None
+        for y_sorted, output in curve_outputs:
+            weighted_sum = np.dot(weights, y_sorted[start:stop])
+            if weight_sum is None:
+                weight_sum = np.sum(weights)
+            output[index] = weighted_sum / weight_sum
+    return outputs
 
 
 def _mad_outliers(residual: np.ndarray, *, threshold: float) -> np.ndarray:
@@ -436,13 +559,10 @@ def regularize_parameters(
         raw_theta[train_indices],
         mode=dispersion_regularization,
     )
-    smoother: Callable[..., np.ndarray]
     if regularization_method == "native":
         bandwidth_selector = sheather_jones_bandwidth
-        smoother = gaussian_nadaraya_watson
     elif regularization_method == "r_stats":
         bandwidth_selector = r_stats_sj_bandwidth
-        smoother = r_stats_ksmooth_normal
     else:
         raise ValueError(f"unknown regularization method: {regularization_method}")
     bandwidth = bandwidth_selector(x_train, adjust=bandwidth_adjust)
@@ -479,10 +599,9 @@ def regularize_parameters(
             )
             outlier[evaluation_indices[local_outlier]] = True
         else:
-            initial_intercept = smoother(
-                x_train, intercept_train, x_train, bandwidth=bandwidth
+            initial_intercept, initial_od = _gaussian_curves(
+                x_train, x_train, intercept_train, od_train, bandwidth=bandwidth
             )
-            initial_od = smoother(x_train, od_train, x_train, bandwidth=bandwidth)
             local_outlier = _mad_outliers(
                 intercept_train - initial_intercept, threshold=outlier_mad_threshold
             ) | _mad_outliers(od_train - initial_od, threshold=outlier_mad_threshold)
@@ -502,10 +621,15 @@ def regularize_parameters(
     )
     regularized_intercept = np.full(raw_intercept.shape, np.nan, dtype=np.float64)
     regularized_theta = np.full(raw_theta.shape, np.nan, dtype=np.float64)
-    regularized_intercept[predict_indices] = smoother(
-        x_train, intercept_train, x_predict, bandwidth=bandwidth
-    )
-    od_predict = smoother(x_train, od_train, x_predict, bandwidth=bandwidth)
+    if regularization_method == "r_stats":
+        intercept_predict, od_predict = _r_stats_ksmooth_normal_curves(
+            x_train, x_predict, intercept_train, od_train, bandwidth=bandwidth
+        )
+    else:
+        intercept_predict, od_predict = _gaussian_curves(
+            x_train, x_predict, intercept_train, od_train, bandwidth=bandwidth
+        )
+    regularized_intercept[predict_indices] = intercept_predict
     theta = _theta_from_dispersion(
         gene_mean[predict_indices],
         geometric_mean[predict_indices],

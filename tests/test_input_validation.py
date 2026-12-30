@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from sctpy import SCTConfig, fit_transform
+from sctpy import SCTConfig, _matrix, fit_transform
 
 
 def _fit(counts: object, **kwargs: object) -> object:
@@ -38,6 +38,110 @@ def test_sparse_duplicate_entries_cannot_hide_negative_counts() -> None:
     counts = sparse.coo_matrix(([-1.0, 2.0, 1.0], ([0, 0, 1], [0, 0, 1])), shape=(2, 2))
     with pytest.raises(ValueError, match="nonnegative"):
         _fit(counts)
+
+
+@pytest.mark.parametrize("container", [sparse.coo_matrix, sparse.coo_array])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    "dtype, a, b", [(np.uint8, 200, 100), (np.int8, 100, 100), (np.float32, 2**24, 1)]
+)
+def test_coo_duplicates_sum_in_float64(container, transpose, dtype, a, b):
+    data = np.array([a, b, 3, 4], dtype=dtype)
+    counts = container((data, ([0, 0, 1, 1], [1, 1, 0, 2])), shape=(2, 3))
+    matrix, _, _, depths = _matrix.prepare_counts_with_depths(
+        counts.T if transpose else counts,
+        gene_names=["x", "y"],
+        cell_names=["a", "b", "c"],
+        orientation="cells_by_genes" if transpose else "genes_by_cells",
+    )
+    assert matrix.has_canonical_format and matrix.dtype == np.float64
+    np.testing.assert_array_equal(matrix.toarray(), [[0, a + b, 0], [3, 0, 4]])
+    np.testing.assert_array_equal(depths, [3, a + b, 4])
+    np.testing.assert_array_equal(counts.data, [a, b, 3, 4])
+
+
+@pytest.mark.parametrize("container", [sparse.csr_matrix, sparse.csc_matrix])
+@pytest.mark.parametrize(
+    "data, error",
+    [
+        ([-1, 2, 1], "nonnegative"),
+        ([0.5, 0.5, 1], "integer-valued"),
+        ([0.5, -1, np.inf], "finite"),
+        ([0.5, -1, 2], "nonnegative"),
+    ],
+)
+def test_compressed_entries_checked_before_coalescing(
+    monkeypatch, container, data, error
+):
+    monkeypatch.setattr(_matrix, "_BLOCK_NNZ", 1)
+    counts = container((data, [0, 0, 1], [0, 2, 3]), shape=(2, 2))
+    with pytest.raises(ValueError, match=error):
+        _fit(counts)
+
+
+def test_invalid_csr_coordinates_rejected():
+    counts = sparse.csr_matrix(np.eye(2))
+    counts.indices[-1] = 2
+    with pytest.raises(ValueError, match="out of bounds"):
+        _fit(counts)
+    counts.indptr[-1] = 0
+    with pytest.raises(ValueError, match="pointers"):
+        _fit(counts)
+
+
+def test_unfiltered_csr_median_propagates_nan():
+    counts = sparse.csr_matrix([[1.0, 1.0, np.nan]])
+    assert np.isnan(_matrix.global_nonzero_median(counts))
+
+
+@pytest.mark.parametrize("transpose", [True, False])
+def test_sparse_preparation_preserves_input_and_float64_depths(transpose):
+    counts = sparse.csr_matrix(
+        (np.array([7, 2**31 - 1, 0, 1, 1], dtype=np.int32), [1, 0, 1, 0, 1], [0, 4, 5]),
+        shape=(2, 2),
+    )
+    original = [a.copy() for a in (counts.data, counts.indices, counts.indptr)]
+    matrix, _, _, depths = _matrix.prepare_counts_with_depths(
+        counts.T if transpose else counts,
+        gene_names=["x", "y"],
+        cell_names=["a", "b"],
+        orientation="cells_by_genes" if transpose else "genes_by_cells",
+    )
+    assert matrix.has_canonical_format and matrix.nnz == 3
+    np.testing.assert_array_equal(depths, [2**31, 8])
+    for a, b in zip(
+        original, (counts.data, counts.indices, counts.indptr), strict=True
+    ):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_csr_stats_match_full_row_reductions(monkeypatch):
+    monkeypatch.setattr(_matrix, "_BLOCK_NNZ", 3)
+    rng = np.random.default_rng(188)
+    x = rng.integers(0, 2**32, size=(11, 39)).astype(np.float64)
+    x[[0, 3, 6, 7, 10]] = 0
+    x[[1, 2, 4], 1:] = 0
+    counts = sparse.csr_matrix(x)
+    squares, logs = _matrix._csr_transformed_sums(counts)
+    for result, operation in ((squares, np.square), (logs, np.log1p)):
+        reference = counts.copy()
+        reference.data = operation(counts.data)
+        np.testing.assert_array_equal(result, np.asarray(reference.sum(axis=1)).ravel())
+    np.testing.assert_array_equal(counts.toarray(), x)
+
+
+@pytest.mark.parametrize("rows", [None, [1, 3], [0, 2], [1, 2, 3], [2], []])
+def test_csr_median_keeps_both_middle_ranks(monkeypatch, rows):
+    monkeypatch.setattr(_matrix, "_BLOCK_NNZ", 2)
+    counts = sparse.csr_matrix(
+        [[1.0, 1.0, 1.0], [1.0, 3.0, 0.0], [0.0] * 3, [1.0, 2**40, 0.0]]
+    )
+    eligible = None if rows is None else np.isin(np.arange(4), rows)
+    data = counts.data.copy()
+    selected = data if eligible is None else counts[eligible].data
+    expected = float(np.median(selected)) if selected.size else 0.0
+    assert _matrix.global_nonzero_median(counts, eligible=eligible) == expected
+    np.testing.assert_array_equal(counts.data, data)
 
 
 def test_zero_library_cell_is_rejected() -> None:

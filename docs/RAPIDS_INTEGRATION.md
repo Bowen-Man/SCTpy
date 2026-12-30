@@ -1,8 +1,9 @@
 # RAPIDS integration
 
-One package provides a NumPy/SciPy core and an optional CuPy fitting backend. CPU
-installation/import requires no CUDA. This is a hybrid implementation: CPU counts,
-selection, regularization, residuals and outputs; GPU batched Cox--Reid roots.
+One package provides a NumPy/SciPy core and an optional CuPy backend. CPU
+installation and import require no CUDA. The CPU handles count validation,
+selection, regularization and HVG ranking. The GPU computes batched Cox--Reid
+roots and large float64 residual blocks.
 
 ## AnnData and device contract
 
@@ -10,16 +11,32 @@ selection, regularization, residuals and outputs; GPU batched Cox--Reid roots.
 - `fit_transform_anndata` returns a result without mutation. `write_anndata` writes
   standard HVG fields, model parameters, serializable metadata and optional result layers.
   Raw counts are preserved. Summary mode does not retain a dense residual matrix.
-- CUDA-backed counts are rejected explicitly. Only selected internal fitting blocks
-  transfer when `cox_reid_backend="cupy"`; there is no automatic backend selection.
+- CUDA-backed counts are rejected explicitly. Set `cox_reid_backend="cupy"` to
+  transfer bounded internal blocks for fitting and residual calculation.
 - Device, stream and allocator belong to the caller. Package code never resets RMM.
   The benchmark owns its optional 512 MiB RMM pool.
 - Residuals for excluded genes are NaN. Select eligible genes or HVGs for downstream PCA.
   Transfer a result layer explicitly with RAPIDS' `anndata_to_GPU` before GPU PCA.
 
-These conventions follow the [AnnData API](https://anndata.readthedocs.io/en/stable/generated/anndata.AnnData.html)
+The input and output conventions follow the [AnnData API](https://anndata.readthedocs.io/en/stable/generated/anndata.AnnData.html)
 and [RAPIDS usage principles](https://rapids-singlecell.scverse.org/en/latest/usage_principles.html).
 **confirmed from official documentation; project decisions**
+
+### Residual blocks
+
+For float64, the CuPy path runs when the first modeled block contains at least
+262,144 entries and a full row fits within 4,194,304 entries. The requested
+`residual_block_size` is an upper bound. Each dense device block holds at most
+32 MiB per float64 or int64 buffer. Several buffers, CUDA workspace and allocator
+caches can coexist. Float32 residuals, small blocks, extreme model inputs and
+custom NumPy error policies retain the host residual calculation.
+
+Sparse input blocks transfer observed coordinates and counts. The device evaluates
+all coordinates because an implicit zero can acquire a corrected count. Correction
+uses the unclipped residual and rounds to the nearest even integer at ties. The CPU
+receives compacted counts and row summaries. Only full output also transfers the
+dense residual blocks. Reduction order can affect the last bits of a variance, so
+the CPU recomputes rows with overlapping roundoff bounds before HVG ranking.
 
 ## Upstream alignment
 
@@ -37,15 +54,16 @@ most `1.70e-7` on the 800 x 240 fixture. **measured on 2026-11-03**
 
 An upstream API name, dependency arrangement and acceptance remain **unknown** until
 maintainer discussion. This package does not claim the historical R API or a fully
-device-resident RAPIDS implementation. CUDA 12 has an installation extra but was not
-tested on this machine; CUDA 13 / CuPy 14.2 / RMM 26.10 was tested.
+device-resident RAPIDS implementation. The historical RAPIDS checks used CUDA 13,
+CuPy 14.2 and RMM 26.10.
 
-## Performance evidence
+## Historical fitting benchmarks
 
-CPU profiling selected Cox--Reid score/root evaluation as the first GPU candidate.
+These benchmarks predate GPU residual blocks. CPU profiling selected Cox--Reid
+score/root evaluation as the first GPU candidate.
 The isolated 64/128/256-gene, 10,000-cell experiment measured 17.9--18.7x root-block
 speedup and 44--176 MiB logical RMM peak usage, including transfers. Those figures are
-not complete-pipeline speedups. No custom CUDA, Triton or asynchronous staging was added.
+specific to the root block.
 
 Public PBMC uses the licensed fixture and ordered 2,000-gene/2,000-cell manifest in
 [VALIDATION.md](VALIDATION.md), 128-gene fit blocks, float64 and one BLAS/OpenMP thread.

@@ -62,35 +62,92 @@ def poisson_offset_intercept(y: np.ndarray, exposure: np.ndarray) -> float:
     return float(np.log(total / exposure.sum()))
 
 
+@dataclass(frozen=True)
+class _NBCountLookup:
+    values: np.ndarray
+    indices: np.ndarray
+    log_factorial: np.ndarray
+
+
+def _nb_count_lookup(y: np.ndarray) -> _NBCountLookup | None:
+    """Index small integer counts once per gene, outside the optimizer."""
+    if type(y) is not np.ndarray or y.ndim != 1 or y.dtype != np.float64 or y.size < 64:
+        return None
+    maximum = y.max()
+    if not 0 <= y.min() <= maximum < y.size // 2:
+        return None
+    indices = y.astype(np.intp)
+    if not np.array_equal(indices, y):
+        return None
+    values = np.arange(int(maximum) + 1, dtype=np.float64)
+    return _NBCountLookup(values, indices, gammaln(values + 1.0))
+
+
+def _nb_objective(
+    y: np.ndarray,
+    log_mu: np.ndarray,
+    log_theta: float,
+    theta: float,
+    log_mu_plus_theta: np.ndarray,
+    lookup: _NBCountLookup | None = None,
+) -> float:
+    if lookup is None:
+        coefficient = gammaln(y + theta) - gammaln(theta) - gammaln(y + 1.0)
+    else:
+        # Gather in cell order before combining with means or reducing.
+        coefficient = (
+            gammaln(lookup.values + theta) - gammaln(theta) - lookup.log_factorial
+        )[lookup.indices]
+    log_likelihood = (
+        coefficient + theta * log_theta + y * log_mu - (y + theta) * log_mu_plus_theta
+    )
+    return -float(np.sum(log_likelihood))
+
+
+def _cox_reid_objective(
+    y: np.ndarray,
+    mu: np.ndarray,
+    intercept: float,
+    theta: float,
+    log_exposure: np.ndarray,
+) -> float:
+    """Report the likelihood at the fitted parameters without computing gradients."""
+    if not np.isfinite(theta):
+        return float(np.sum(mu - y * np.log(mu) + gammaln(y + 1.0), dtype=np.float64))
+    log_mu = np.float64(intercept) + log_exposure
+    log_theta = np.float64(np.log(theta))
+    # Match the optimizer's log-parameter evaluation, including the round trip.
+    return _nb_objective(
+        y, log_mu, log_theta, float(np.exp(log_theta)), np.logaddexp(log_mu, log_theta)
+    )
+
+
 def _negative_log_likelihood_and_gradient(
     parameters: np.ndarray,
     y: np.ndarray,
     log_exposure: np.ndarray,
+    lookup: _NBCountLookup | None = None,
 ) -> tuple[float, np.ndarray]:
     intercept, log_theta = parameters
     theta = float(np.exp(log_theta))
     log_mu = intercept + log_exposure
     mu = np.exp(log_mu)
     log_mu_plus_theta = np.logaddexp(log_mu, log_theta)
-
-    log_likelihood = (
-        gammaln(y + theta)
-        - gammaln(theta)
-        - gammaln(y + 1.0)
-        + theta * log_theta
-        + y * log_mu
-        - (y + theta) * log_mu_plus_theta
-    )
+    objective = _nb_objective(y, log_mu, log_theta, theta, log_mu_plus_theta, lookup)
     score_intercept = np.sum(theta * (y - mu) / (mu + theta))
-    score_theta = np.sum(
+    psi = (
         digamma(y + theta)
+        if lookup is None
+        else digamma(lookup.values + theta)[lookup.indices]
+    )
+    score_theta = np.sum(
+        psi
         - digamma(theta)
         + log_theta
         + 1.0
         - log_mu_plus_theta
         - (y + theta) / (mu + theta)
     )
-    objective = -float(np.sum(log_likelihood))
     gradient = -np.asarray([score_intercept, theta * score_theta], dtype=np.float64)
     return objective, gradient
 
@@ -120,7 +177,7 @@ def fit_nb_offset(
     result = minimize(
         _negative_log_likelihood_and_gradient,
         initial,
-        args=(y, np.log(exposure)),
+        args=(y, np.log(exposure), _nb_count_lookup(y)),
         method="L-BFGS-B",
         jac=True,
         bounds=((-50.0, 5.0), (np.log(theta_min), np.log(theta_max))),
@@ -147,22 +204,52 @@ def offset_intercept(
     y: np.ndarray,
     exposure: np.ndarray,
     dispersion: float,
+    *,
+    jit_offset: bool = False,
 ) -> tuple[float, int]:
     """Fit one offset intercept for a fixed NB2 dispersion."""
-    if float(np.sum(y)) == 0.0:
+    total = float(y.sum())
+    if total == 0.0:
         return -np.inf, 0
+    depth = exposure.sum()
+    center = float(np.log(total / depth))
     if dispersion == 0.0:
-        intercept = poisson_offset_intercept(y, exposure)
-        return intercept, 0
+        return center, 0
 
-    center = poisson_offset_intercept(y, exposure)
     lower = center - 30.0
     upper = center + 30.0
 
-    def score(intercept: float) -> float:
-        mu = np.exp(intercept) * exposure
-        value = float(np.sum((y - mu) / (1.0 + dispersion * mu)))
-        return value
+    # For validated counts and positive depths these bounds keep even the
+    # bracket endpoints far from overflow. Preserve NumPy's error handling
+    # outside that domain and keep the original reduction in both paths.
+    if (
+        jit_offset
+        and not hasattr(np, "set_numeric_ops")
+        and type(y) is np.ndarray
+        and type(exposure) is np.ndarray
+        and y.ndim == 1
+        and exposure.shape == y.shape
+        and y.dtype == exposure.dtype == np.float64
+        and y.flags.carray
+        and exposure.flags.carray
+        and type(dispersion) is float
+        and 1.0e-100 <= dispersion <= 1.0e100
+        and 1.0 <= total <= 2.0**100
+        and 1.0 <= depth <= 2.0**100
+        and np.geterrcall() is None
+        and np.geterr()
+        == {"over": "warn", "under": "ignore", "invalid": "warn", "divide": "warn"}
+    ):
+        from ._jit_offset import score_terms
+
+        def score(intercept: float) -> float:
+            return float(score_terms(y, exposure, np.exp(intercept), dispersion).sum())
+
+    else:
+
+        def score(intercept: float) -> float:
+            mu = np.exp(intercept) * exposure
+            return float(((y - mu) / (1.0 + dispersion * mu)).sum())
 
     root, result = brentq(
         score,
@@ -191,6 +278,9 @@ def _scaled_digamma_series(phi: Any, counts: Any, *, xp: Any = np) -> Any:
     series = log_ratio / phi + 0.5 * scaled_counts / (1.0 + scaled_counts)
     # expm1(-2*k*t) = expm1(-2*t) * sum(exp(-2*j*t), j=0..k-1).
     first_difference = xp.expm1(-2.0 * log_ratio)
+    if xp is np:
+        # Release initialization arrays before the coefficient loop allocates scratch.
+        del scaled_counts, log_ratio
     ratio_squared = 1.0 + first_difference
     geometric_sum = 1.0
     phi_power = phi
@@ -218,7 +308,25 @@ def _scaled_digamma_difference(
         output = np.empty_like(counts, dtype=np.float64)
         output[small] = _scaled_digamma_series(dispersion[small, None], counts[small])
         theta = (1.0 / dispersion[~small])[:, None]
-        output[~small] = theta * (psi(theta + counts[~small]) - psi(theta))
+        if (
+            psi is digamma
+            and type(dispersion) is np.ndarray
+            and type(counts) is np.ndarray
+            and counts.ndim == 2
+            and dispersion.shape == (counts.shape[0],)
+            and dispersion.dtype == counts.dtype == np.float64
+            and counts.flags.c_contiguous
+            and counts.flags.aligned
+            and dispersion.flags.aligned
+        ):
+            direct = counts[~small]
+            np.add(theta, direct, out=direct)
+            psi(direct, out=direct)
+            np.subtract(direct, psi(theta), out=direct)
+            np.multiply(theta, direct, out=direct)
+            output[~small] = direct
+        else:
+            output[~small] = theta * (psi(theta + counts[~small]) - psi(theta))
         return output
     phi = xp.minimum(dispersion, cutoff)[:, None]
     series = _scaled_digamma_series(phi, counts, xp=xp)
@@ -229,34 +337,126 @@ def _scaled_digamma_difference(
     return xp.where(dispersion[:, None] <= cutoff, series, direct)
 
 
+def _cox_reid_likelihood_score(
+    dispersion: np.ndarray,
+    inverse_dispersion: np.ndarray,
+    y: np.ndarray,
+    mu: np.ndarray,
+) -> np.ndarray:
+    scaled_mu = mu * dispersion[:, None]
+    inverse = inverse_dispersion[:, None]
+    if (
+        mu.dtype == np.float64
+        and mu.flags.c_contiguous
+        and mu.ndim == 2
+        and mu.size > 0
+        and scaled_mu.shape == mu.shape
+        and scaled_mu.flags.c_contiguous
+        and np.all(scaled_mu >= 1.0e-4)
+    ):
+        likelihood_term = np.log1p(scaled_mu) - mu / (mu + inverse)
+    else:
+        likelihood_term = np.empty_like(scaled_mu)
+        tiny = scaled_mu < 1.0e-10
+        small = (scaled_mu >= 1.0e-10) & (scaled_mu < 1.0e-4)
+        regular = ~(tiny | small)
+        likelihood_term[tiny] = scaled_mu[tiny] ** 2 * (
+            1.0 / (1.0 + scaled_mu[tiny]) - 0.5
+        )
+        inverse_grid = np.broadcast_to(inverse, mu.shape)
+        suggestion = np.log1p(scaled_mu[small]) - mu[small] / (
+            mu[small] + inverse_grid[small]
+        )
+        upper = scaled_mu[small] ** 2 / (1.0 + scaled_mu[small])
+        lower = scaled_mu[small] ** 2 * (1.0 / (1.0 + scaled_mu[small]) - 0.5)
+        likelihood_term[small] = np.clip(suggestion, lower, upper)
+        likelihood_term[regular] = np.log1p(scaled_mu[regular]) - mu[regular] / (
+            mu[regular] + inverse_grid[regular]
+        )
+    if (
+        type(mu) is np.ndarray
+        and type(y) is np.ndarray
+        and type(likelihood_term) is np.ndarray
+        and type(inverse_dispersion) is np.ndarray
+        and mu.ndim == 2
+        and y.shape == likelihood_term.shape == mu.shape
+        and inverse_dispersion.shape == (mu.shape[0],)
+        and mu.dtype
+        == y.dtype
+        == likelihood_term.dtype
+        == inverse_dispersion.dtype
+        == np.float64
+        and mu.flags.c_contiguous
+        and y.flags.c_contiguous
+        and likelihood_term.flags.c_contiguous
+        and mu.flags.aligned
+        and y.flags.aligned
+        and likelihood_term.flags.aligned
+        and inverse_dispersion.flags.aligned
+    ):
+        count_ratio = mu + inverse
+        np.divide(y, count_ratio, out=count_ratio)
+        np.add(likelihood_term, count_ratio, out=count_ratio)
+        return inverse_dispersion * np.sum(count_ratio, axis=1)
+    return inverse_dispersion * np.sum(
+        likelihood_term + y / (mu + inverse_dispersion[:, None]), axis=1
+    )
+
+
+def _digamma_lookup(y: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Index repeated counts once for the fixed set of bisection rows."""
+    if not y.size or not y.flags.c_contiguous or y.shape[1] < 64:
+        return None
+    # Bound the table by distinct values, even for a very large outlier.
+    counts = []
+    indices = np.empty(y.shape, dtype=np.intp)
+    for i, row in enumerate(y):
+        values, inverse = np.unique(row, return_inverse=True)
+        if 2 * values.size > y.shape[1]:
+            return None
+        counts.append(values)
+        indices[i] = inverse
+    width = max(values.size for values in counts)
+    table = np.zeros((len(counts), width), dtype=np.float64)
+    for i, values in enumerate(counts):
+        table[i, : values.size] = values
+    indices += np.arange(len(counts), dtype=np.intp)[:, None] * width
+    return table, indices
+
+
 def _cox_reid_score_batch(
-    log_dispersion: np.ndarray, y: np.ndarray, mu: np.ndarray
+    log_dispersion: np.ndarray,
+    y: np.ndarray,
+    mu: np.ndarray,
+    *,
+    lookup: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Evaluate independent Cox--Reid scores in one float64 gene block."""
     dispersion = np.exp(np.asarray(log_dispersion, dtype=np.float64))
     inverse_dispersion = 1.0 / dispersion
-    scaled_mu = mu * dispersion[:, None]
+    # Release the likelihood temporaries before allocating the digamma work set.
+    likelihood_score = _cox_reid_likelihood_score(dispersion, inverse_dispersion, y, mu)
+    if lookup is None:
+        digamma_score = np.sum(_scaled_digamma_difference(dispersion, y), axis=1)
+    else:
+        counts, indices = lookup
+        values = _scaled_digamma_difference(dispersion, counts)
+        # Gather in cell order to preserve the float64 reduction exactly.
+        digamma_score = np.sum(values.ravel()[indices], axis=1)
 
-    likelihood_term = np.empty_like(scaled_mu)
-    tiny = scaled_mu < 1.0e-10
-    small = (scaled_mu >= 1.0e-10) & (scaled_mu < 1.0e-4)
-    regular = ~(tiny | small)
-    likelihood_term[tiny] = scaled_mu[tiny] ** 2 * (1.0 / (1.0 + scaled_mu[tiny]) - 0.5)
-    inverse = np.broadcast_to(inverse_dispersion[:, None], mu.shape)
-    suggestion = np.log1p(scaled_mu[small]) - mu[small] / (mu[small] + inverse[small])
-    upper = scaled_mu[small] ** 2 / (1.0 + scaled_mu[small])
-    lower = scaled_mu[small] ** 2 * (1.0 / (1.0 + scaled_mu[small]) - 0.5)
-    likelihood_term[small] = np.clip(suggestion, lower, upper)
-    likelihood_term[regular] = np.log1p(scaled_mu[regular]) - mu[regular] / (
-        mu[regular] + inverse[regular]
-    )
-    likelihood_score = inverse_dispersion * np.sum(
-        likelihood_term + y / (mu + inverse_dispersion[:, None]), axis=1
-    )
-
-    digamma_score = np.sum(_scaled_digamma_difference(dispersion, y), axis=1)
-
-    weights = mu / (1.0 + dispersion[:, None] * mu)
+    if (
+        type(mu) is np.ndarray
+        and mu.dtype == np.float64
+        and mu.ndim == 2
+        and mu.flags.c_contiguous
+        and mu.flags.aligned
+        and dispersion.shape == (mu.shape[0],)
+    ):
+        weights = dispersion[:, None] * mu
+        np.add(1.0, weights, out=weights)
+        np.divide(mu, weights, out=weights)
+    else:
+        weights = mu / (1.0 + dispersion[:, None] * mu)
     adjustment = (
         0.5
         * dispersion
@@ -318,16 +518,19 @@ def fit_cox_reid_offset_batch(y: np.ndarray, exposure: np.ndarray) -> list[GeneF
     bracketed = ~(poisson | ceiling)
     upper = np.log(upper_dispersion)
     root_iterations = np.zeros(y.shape[0], dtype=np.int64)
-    for _ in range(48):
-        active_indices = np.flatnonzero(bracketed)
-        if active_indices.size == 0:
-            break
-        midpoint = 0.5 * (lower[active_indices] + upper[active_indices])
-        score = _cox_reid_score_batch(midpoint, y[active_indices], mu[active_indices])
-        positive = score > 0.0
-        lower[active_indices[positive]] = midpoint[positive]
-        upper[active_indices[~positive]] = midpoint[~positive]
-        root_iterations[active_indices] += 1
+    if np.any(bracketed):
+        counts, means = y[bracketed], mu[bracketed]
+        lookup = _digamma_lookup(counts)
+        lo, hi = lower[bracketed], upper[bracketed]
+        bisections = 48
+        for _ in range(bisections):
+            midpoint = 0.5 * (lo + hi)
+            score = _cox_reid_score_batch(midpoint, counts, means, lookup=lookup)
+            positive = score > 0.0
+            lo[positive] = midpoint[positive]
+            hi[~positive] = midpoint[~positive]
+        lower[bracketed], upper[bracketed] = lo, hi
+        root_iterations[bracketed] = bisections
 
     dispersion = np.exp(0.5 * (lower + upper))
     dispersion[poisson] = 0.0
@@ -341,19 +544,9 @@ def fit_cox_reid_offset_batch(y: np.ndarray, exposure: np.ndarray) -> list[GeneF
     output: list[GeneFit] = []
     log_exposure = np.log(exposure)
     for index in range(y.shape[0]):
-        if np.isfinite(theta[index]):
-            objective, _ = _negative_log_likelihood_and_gradient(
-                np.asarray([intercept[index], np.log(theta[index])]),
-                y[index],
-                log_exposure,
-            )
-        else:
-            objective = float(
-                np.sum(
-                    mu[index] - y[index] * np.log(mu[index]) + gammaln(y[index] + 1.0),
-                    dtype=np.float64,
-                )
-            )
+        objective = _cox_reid_objective(
+            y[index], mu[index], intercept[index], theta[index], log_exposure
+        )
         output.append(
             GeneFit(
                 intercept=float(intercept[index]),
@@ -426,16 +619,9 @@ def fit_cox_reid_offset(y: np.ndarray, exposure: np.ndarray) -> GeneFit:
             dispersion_iterations += int(result.iterations)
 
     theta = np.inf if dispersion == 0.0 else 1.0 / dispersion
-    if np.isfinite(theta):
-        objective, _ = _negative_log_likelihood_and_gradient(
-            np.asarray([preliminary_intercept, np.log(theta)]),
-            y,
-            np.log(exposure),
-        )
-    else:
-        objective = float(
-            np.sum(mu - y * np.log(mu) + gammaln(y + 1.0), dtype=np.float64)
-        )
+    objective = _cox_reid_objective(
+        y, mu, preliminary_intercept, theta, np.log(exposure)
+    )
     return GeneFit(
         intercept=preliminary_intercept,
         theta=float(theta),

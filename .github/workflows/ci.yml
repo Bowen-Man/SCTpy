@@ -46,6 +46,12 @@ jobs:
         run: python -m pip install -e ".[test,anndata,benchmark]"
       - name: Run tests
         run: python -m pytest
+      - name: Test optional JIT kernels
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: |
+          python -m pip install -e ".[jit]"
+          python -c "import numba"
+          python -m pytest tests/test_jit_correction.py tests/test_jit_offset.py tests/test_jit_input.py
 
   package:
     runs-on: ubuntu-latest
@@ -74,4 +80,4 @@ jobs:
         run: |
           python -m venv /tmp/sct-wheel-smoke
           /tmp/sct-wheel-smoke/bin/python -m pip install dist/*.whl
-          /tmp/sct-wheel-smoke/bin/python -c "import sctpy; assert sctpy.__version__ == '0.1.0a2'"
+          /tmp/sct-wheel-smoke/bin/python -c "import sctpy; assert sctpy.__version__ == '0.1.0a4'"

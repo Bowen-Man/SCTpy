@@ -435,8 +435,9 @@ def main() -> None:
         "generated_on": datetime.now(timezone.utc).date().isoformat(),
         "python": sys.version,
         "versions": {
-            name: importlib.metadata.version(name)
-            for name in ("numpy", "scipy", "sctpy")
+            "numpy": importlib.metadata.version("numpy"),
+            "scipy": importlib.metadata.version("scipy"),
+            "sctpy": importlib.metadata.version("sct-python"),
         },
         "compute_warmups_per_process": args.compute_warmups,
         "platform": sys.platform,

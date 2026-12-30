@@ -3,6 +3,8 @@ import pytest
 
 from sctpy._regularize import (
     _dispersion_target,
+    _gaussian_curves,
+    _normal_derivative_functional,
     _regularization_prediction_points,
     _theta_from_dispersion,
     r_stats_binned_outliers,
@@ -10,6 +12,41 @@ from sctpy._regularize import (
     r_stats_sj_bandwidth,
     sheather_jones_bandwidth,
 )
+
+
+@pytest.mark.parametrize("order", [4, 6])
+def test_gaussian_derivative_tiles_retain_block_reduction(order: int) -> None:
+    x = np.linspace(-3.0, 2.0, 503) ** 3
+    bandwidth = 0.65
+    total = 0.0
+    for start in range(0, len(x), 256):
+        u = (x[start : start + 256, None] - x[None, :]) / bandwidth
+        z = u * u
+        density = (1.0 / np.sqrt(2.0 * np.pi)) * np.exp(-0.5 * z)
+        if order == 4:
+            polynomial = z * z - 6.0 * z + 3.0
+        else:
+            polynomial = z * z * z - 15.0 * z * z + 45.0 * z - 15.0
+        total += float(np.sum(polynomial * density))
+    expected = total / (x.size * (x.size - 1) * bandwidth ** (order + 1))
+    actual = _normal_derivative_functional(x, bandwidth=bandwidth, order=order)
+    assert actual == (expected if order == 4 else -expected)
+
+
+@pytest.mark.parametrize("bandwidth", [0.004, 0.75, 25.0])
+def test_shared_kernel_matches_independent_gaussian_curves(bandwidth: float) -> None:
+    x = np.repeat(np.linspace(-2.0, 2.0, 23), 3)
+    points = np.linspace(-4.0, 5.0, 53)
+    curves = (np.cos(x), np.arange(x.size, dtype=np.float64)[::-1])
+    actual = _gaussian_curves(x, points, *curves, bandwidth=bandwidth, block_size=16)
+    sigma = bandwidth / (4.0 * 0.6744897501960817)
+    for curve, result in zip(curves, actual, strict=True):
+        for start in range(0, points.size, 16):
+            block = points[start : start + 16]
+            log_weights = -0.5 * ((block[:, None] - x[None, :]) / sigma) ** 2
+            weights = np.exp(log_weights - log_weights.max(axis=1, keepdims=True))
+            expected = (weights @ curve) / weights.sum(axis=1)
+            np.testing.assert_array_equal(result[start : start + 16], expected)
 
 
 def test_sheather_jones_bandwidth_is_affine_equivariant() -> None:
